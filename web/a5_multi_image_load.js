@@ -63,6 +63,15 @@ function viewURL(file, revision) {
     return api.apiURL(`/view?${query}`);
 }
 
+function ensureReferenceInputs(node) {
+    for (let index = 0; index < 6; index++) {
+        const name = `image_${index + 1}`;
+        const input = node.inputs?.find(input => input.name === name)
+            ?? node.addInput(name, "IMAGE");
+        input.label = String(index + 1);
+    }
+}
+
 function createEditor(node, inputName, inputData) {
     ensureStyle();
     if (editors.has(node)) return { widget: editors.get(node).widget };
@@ -142,14 +151,22 @@ function createEditor(node, inputName, inputData) {
         commit(next);
     }
 
+    function hasExternalInput(index) {
+        return node.inputs?.find(input => input.name === `image_${index + 1}`)?.link != null;
+    }
+
     function refreshTooltip(index) {
         const slot = state.slots[index], tile = tiles[index];
+        const external = hasExternalInput(index);
         let text = slot.file || `Image ${index + 1}: drop or upload an image`;
         if (tile.image.naturalWidth) {
             const w = tile.image.naturalWidth, h = tile.image.naturalHeight;
             const [ow, oh] = referenceSize(w, h, state);
-            text += `\nOriginal: ${w} × ${h}\nReference: ${slot.enabled ? `${ow} × ${oh}` : "bypassed"}`;
+            text += `\n${external ? "Stored image" : "Original"}: ${w} × ${h}`;
+            if (!external) text += `\nReference: ${slot.enabled ? `${ow} × ${oh}` : "bypassed"}`;
         }
+        if (external) text += `\nReference: ${slot.enabled ? `external input ${index + 1}${state.resize ? " (resize enabled)" : ""}` : "bypassed"}`
+            + "\nDisconnect the input to use the stored image again. The image list still uses enabled stored images.";
         tile.preview.title = text;
         tile.filename.title = text;
     }
@@ -157,22 +174,26 @@ function createEditor(node, inputName, inputData) {
     function render() {
         state.slots.forEach((slot, index) => {
             const tile = tiles[index];
+            const external = hasExternalInput(index);
             tile.enable.checked = slot.enabled;
             tile.root.classList.toggle("is-bypassed", !slot.enabled);
+            tile.root.classList.toggle("is-overridden", external);
+            tile.external.hidden = !external;
             tile.enable.title = slot.enabled ? `Bypass image ${index + 1}` : `Enable image ${index + 1}`;
             tile.filename.textContent = slot.file ? `${slot.file} ▾` : "Choose image ▾";
             if (tile.file !== slot.file || tile.revision !== revision) {
                 tile.file = slot.file;
                 tile.revision = revision;
                 tile.placeholder.hidden = !!slot.file;
-                tile.placeholder.textContent = "Drop image";
+                tile.placeholder.textContent = external ? "External input" : "Drop image";
                 tile.image.hidden = !slot.file;
                 if (slot.file) tile.image.src = viewURL(slot.file, revision);
                 else tile.image.removeAttribute("src");
             }
+            if (!slot.file) tile.placeholder.textContent = external ? "External input" : "Drop image";
             refreshTooltip(index);
             const output = node.outputs?.[index];
-            if (output) output.label = `${index + 1}${slot.file && !slot.enabled ? " · bypass" : ""}`;
+            if (output) output.label = `${index + 1}${(slot.file || external) && !slot.enabled ? " · bypass" : ""}`;
         });
         resize.checked = state.resize;
         mp.value = String(state.megapixels);
@@ -180,7 +201,7 @@ function createEditor(node, inputName, inputData) {
         resizeLabel.title = state.downscale_only ? "Resize references · downscale only" : "Resize references · originals in list stay unchanged";
         const active = state.slots.filter(s => s.enabled && s.file).length;
         count.textContent = `${state.extras.length} extras`;
-        count.title = `${active} active references + ${state.extras.length} extras = ${collectionFiles(state).length} original images. Drop or paste here; click to manage extras.`;
+        count.title = `${active} enabled stored images + ${state.extras.length} extras = ${collectionFiles(state).length} original images. External inputs are not included. Drop or paste here; click to manage extras.`;
         clear.disabled = !state.extras.length || pendingUploads > 0;
         if (collectionDialog?.isConnected) renderCollection(collectionDialog);
         root.setAttribute("aria-busy", String(pendingUploads > 0));
@@ -369,6 +390,42 @@ function createEditor(node, inputName, inputData) {
         message(`Image ${index + 1} copied to Clipspace.`);
     }
 
+    function clipspaceFile() {
+        const clipspace = ComfyApp?.clipspace;
+        if (!clipspace) return null;
+        const selected = clipspace.selectedIndex ?? 0;
+        const reference = clipspace.images?.[selected];
+        if (reference?.filename) return annotatedFile(reference);
+        // Load Image may expose only the preview URL, without output metadata.
+        const source = clipspace.imgs?.[selected]?.src;
+        if (source) {
+            try {
+                const url = new URL(source, location.href);
+                const filename = url.searchParams.get("filename");
+                if (url.origin === location.origin && url.pathname.endsWith("/view") && filename) {
+                    return annotatedFile({ filename, subfolder: url.searchParams.get("subfolder") ?? "",
+                        type: url.searchParams.get("type") ?? "input" });
+                }
+            } catch { /* Try the loader's saved filename below. */ }
+        }
+        // A freshly configured Load Image can be copied before its preview loads.
+        if (selected === 0 && !source) {
+            const value = clipspace.widgets?.find(widget => widget.name === "image")?.value;
+            if (typeof value === "string" && value) return value;
+            if (value?.filename) return annotatedFile(value);
+        }
+        return null;
+    }
+
+    function pasteClipspace(index) {
+        const file = clipspaceFile();
+        if (!file) { message("No saved image selected in Clipspace.", true); return; }
+        // Reuse the server file, replacing only this slot and retaining its bypass state.
+        revision = Date.now();
+        commit(placeFiles(state, [file], index));
+        message(`Image ${index + 1} pasted from Clipspace.`);
+    }
+
     function showImageMenu(event, index) {
         event.preventDefault(); event.stopPropagation();
         dismissImageMenu?.();
@@ -396,6 +453,7 @@ function createEditor(node, inputName, inputData) {
         add("Copy image", copyClipboard, !state.slots[index].file);
         if (typeof ComfyApp?.copyToClipspace === "function") {
             add("Copy (Clipspace)", copyClipspace, !state.slots[index].file);
+            add("Paste (Clipspace)", pasteClipspace, !clipspaceFile());
         }
         menu.addEventListener("contextmenu", e => { e.preventDefault(); e.stopPropagation(); });
         menu.addEventListener("pointerdown", e => e.stopPropagation());
@@ -502,7 +560,9 @@ function createEditor(node, inputName, inputData) {
         image.alt = `Reference ${index + 1}`;
         image.draggable = false;
         const placeholder = element("span", "a5-multi-placeholder", "Drop image");
-        preview.append(image, placeholder);
+        const external = element("span", "a5-multi-external", `Input ${index + 1}`);
+        external.hidden = true;
+        preview.append(image, placeholder, external);
         const fileRow = element("div", "a5-multi-file");
         const selector = element("div", "a5-multi-selector");
         const filename = button("a5-multi-filename", "Choose image ▾", `Choose existing image ${index + 1}`, () => { void chooseExisting(index); });
@@ -518,7 +578,7 @@ function createEditor(node, inputName, inputData) {
         tile.addEventListener("contextmenu", event => showImageMenu(event, index));
         image.addEventListener("load", () => refreshTooltip(index));
         image.addEventListener("error", () => { image.hidden = true; placeholder.hidden = false; placeholder.textContent = "Unavailable"; });
-        tiles.push({ root: tile, enable, preview, image, placeholder, filename, file: undefined });
+        tiles.push({ root: tile, enable, preview, image, placeholder, filename, external, file: undefined });
         grid.append(tile);
     }
 
@@ -592,6 +652,7 @@ function createEditor(node, inputName, inputData) {
     };
     widget.options.minNodeSize = [230, 390];
     const editor = { widget, root, getState: () => parseState(state), mutate,
+        render,
         refresh() { revision = Date.now(); render(); },
         destroy() { removed = true; closeImageMenu?.(); closeDialog(); },
         upload, drop, selectTarget,
@@ -599,6 +660,12 @@ function createEditor(node, inputName, inputData) {
     editors.set(node, editor);
     const previousRemoved = node.onRemoved;
     node.onRemoved = function () { editor.destroy(); return previousRemoved?.apply(this, arguments); };
+    const previousConnectionsChange = node.onConnectionsChange;
+    node.onConnectionsChange = function () {
+        const result = previousConnectionsChange?.apply(this, arguments);
+        if (!removed) render();
+        return result;
+    };
     // The same hooks are used by the core uploader, including paste on a selected node.
     node.pasteFiles = files => {
         if (!Array.from(files).some(isImage)) return false;
@@ -614,14 +681,25 @@ function createEditor(node, inputName, inputData) {
 app.registerExtension({
     name: "A5.MultiImageLoad",
     getCustomWidgets() { return { [WIDGET_TYPE]: createEditor }; },
-    beforeRegisterNodeDef(_nodeType, nodeData) {
+    beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_CLASS) return;
         // Only the browser definition changes; the backend/API input remains STRING.
         nodeData.input.required.state[0] = WIDGET_TYPE;
+        // Older workflows serialize no image inputs. Restore the new sockets
+        // after configuration without touching saved widgets or output links.
+        const previousConfigure = nodeType.prototype.onConfigure;
+        nodeType.prototype.onConfigure = function () {
+            const result = previousConfigure?.apply(this, arguments);
+            ensureReferenceInputs(this);
+            editors.get(this)?.render();
+            return result;
+        };
     },
     loadedGraphNode(node) { editors.get(node)?.refresh(); },
     nodeCreated(node) {
         if (node.comfyClass !== NODE_CLASS) return;
+        ensureReferenceInputs(node);
+        editors.get(node)?.render();
         for (let index = 0; index < 6; index++) if (node.outputs?.[index]) node.outputs[index].label = String(index + 1);
     },
     getNodeMenuItems(node) {

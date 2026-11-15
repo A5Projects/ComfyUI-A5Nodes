@@ -7,6 +7,28 @@ outpainting utilities.
 Existing A5 node IDs are preserved so workflows created with the standalone
 versions remain compatible.
 
+## Changes in 0.1.6
+
+- Universal Latent Presets now uses a megapixel field and a short aspect-ratio
+  dropdown instead of fixed resolution presets. Supports 8, 16, and custom MPx
+  targets, with invert, manual dimensions and batch size retained. Existing
+  saved presets and connected inputs migrate without changing their sizes or wiring.
+- Confirmed empty-latent compatibility with Flux.3 using **Flux 2**, and MiniMax
+  H3 Image using **SD3 / Flux.1 / Qwen / Chroma** through current standard ComfyUI
+  samplers. This checks latent shapes and sizing, not full model generation.
+- Multi Image Load now has six optional image inputs. Each temporarily overrides
+  its matching reference output, respects bypass/resize, and leaves the stored
+  image and `image_list` unchanged. Connected slots show a dimmed thumbnail and
+  an **Input N** badge; disconnecting restores the stored reference.
+- Added per-slot **Paste (Clipspace)**, preserving other slots, bypass settings
+  and cables. Old workflows gain the new input sockets automatically.
+- Scale/padding avoids the deprecated widget-input import on current ComfyUI
+  frontends, while retaining compatibility with older frontends and saved pixel inputs.
+- Fixed scale/padding workflow migration so connected legacy pixel inputs keep
+  their cables on the correct sockets after reopening a saved workflow.
+
+Restart ComfyUI and refresh the browser after updating.
+
 ## Changes in 0.1.5
 
 Personal note: In order to get the node pack merged  into ComfyUI Manager natively, which is now done, it was necessary to remove the convenient but vulnerable automatic transfer of a previously set server auth token. So if set in a older version, you will have to re-enter your llm token with this version once (per server). The token will be saved for THAT server from then on. Each server has now it's own token assigned. 
@@ -74,11 +96,18 @@ A compact 2-column × 3-row image loader with six independent `IMAGE` outputs
 and an `image_list` output for processing images individually. No masks or
 combined batch are produced.
 
+- Optional image inputs **1–6** temporarily override their matching reference
+  outputs. Connected slots show a dimmed stored thumbnail and an **Input N** badge.
+  The slot checkbox still bypasses that output, and reference resize also applies
+  to external images. Disconnecting restores the stored image. External inputs
+  never enter `image_list`; that output keeps the enabled stored originals and extras.
 - Use each slot's previous/next arrows to browse the available image filenames.
 - Load each reference using its upload button, filename list, drag-and-drop,
   or clipboard paste. Right-click any slot, including an empty one, for
-  **Paste image**, **Copy image**, and **Copy (Clipspace)** when supported.
-  Copy uses the original image. Right-click then Escape also selects a slot
+  **Paste image**, **Copy image**, **Copy (Clipspace)**, and **Paste (Clipspace)**
+  when supported. Clipspace paste replaces only the clicked slot with its selected
+  image, keeping bypass and wiring intact. Copy uses the original image.
+  Right-click then Escape also selects a slot
   for Ctrl+V without opening a dialog. Click a loaded thumbnail for a larger preview.
 - Uncheck a tile to bypass its reference and exclude it from the list. The file
   and cable remain in place; the other output numbers never move. Empty and
@@ -111,7 +140,8 @@ normal Load Image file choices in a searchable text list.
 
 Backend/API input: `state` is a JSON string with `version: 1`, six
 `slots: [{file, enabled}, ...]`, `extras: [filename, ...]`, `resize`,
-`megapixels`, and `downscale_only`. Only the last output has `OUTPUT_IS_LIST`.
+`megapixels`, and `downscale_only`. Optional `IMAGE` inputs `image_1` through
+`image_6` override references only. Only the last output has `OUTPUT_IS_LIST`.
 
 Run regression checks from the repository root:
 
@@ -256,7 +286,25 @@ is the rescale only node, without the padding stuff. Unlocking aspect simple str
 
 A5 Universal latent presets
 --
-Set latent format to Flux.2 OR Flux.1, SD3... the Main one, or hidreamo1.  Presets for 1, 2, 3 and 4 Mpx, All the usual aspect ratios, invert button to switch to portrait (vertical mode). There was a similar node for (only) Flux.2, but it outputted the wrong size (latent was twice what you selected). 
+Set the target **megapixels** directly (including 8, 16, or custom amounts), then
+choose one of six **aspect ratios**. Use **invert** for portrait orientation.
+Like the scale/padding node, 1 MPx means 1024 × 1024 pixels; automatically
+calculated dimensions round to multiples of 32. Width and height above 0
+override their respective dimensions, as before.
+
+Choose **Flux 2** for Flux.2 or Flux.3. The **SD3 / Flux.1 / Qwen / Chroma**
+option also works as an empty input for **MiniMax H3 Image** through current
+ComfyUI's standard samplers, which adapt its channels, spatial scale and frame
+dimension. H3 still requires its own model, VAE and conditioning workflow;
+this does not create video/audio latents. **HiDream-O1** remains the pixel-space
+option. Model support does not imply every model will generate well at 16 MPx
+or fit in available memory.
+
+Old saved presets keep their exact sizes on load, using width/height overrides.
+Changing megapixels or aspect ratio clears only these automatically migrated
+overrides; deliberately entered overrides remain. Old API prompts and linked
+preset inputs remain supported. Restart ComfyUI and refresh the browser after
+updating so the new controls and workflow migration load together.
 
 ![image](https://cdn-uploads.huggingface.co/production/uploads/67786db89328893864293f2c/45yxBxbOJ-UY_OiZwoqcT.png)
 

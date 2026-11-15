@@ -73,13 +73,97 @@ class MultiImageLoadTests(unittest.TestCase):
         self.originals[filename] = torch.rand(1, height, width, channels)
         return filename
 
-    def run_node(self):
-        return self.node.load_images(json.dumps(self.state))["result"]
+    def run_node(self, **external_images):
+        return self.node.load_images(json.dumps(self.state), **external_images)["result"]
 
     def test_public_outputs(self):
         self.assertEqual(self.node.RETURN_TYPES, ("IMAGE",) * 7)
         self.assertEqual(self.node.OUTPUT_IS_LIST, (False,) * 6 + (True,))
         self.assertEqual(self.node.RETURN_NAMES[-1], "image_list")
+
+    def test_six_optional_reference_inputs(self):
+        schema = self.node.INPUT_TYPES()
+        self.assertEqual(list(schema["required"]), ["state"])
+        self.assertEqual(list(schema["optional"]), [f"image_{i}" for i in range(1, 7)])
+        for kind, options in schema["optional"].values():
+            self.assertEqual(kind, "IMAGE")
+            self.assertIs(options["lazy"], True)
+
+    def test_external_inputs_override_all_slots_without_changing_internal_list_or_state(self):
+        names = [self.add_image(f"stored-{i}.png", 20 + i, 30 + i) for i in range(6)]
+        for slot, name in zip(self.state["slots"], names):
+            slot["file"] = name
+        extra = self.add_image("extra.png")
+        self.state["extras"] = [extra, names[0]]
+        before = copy.deepcopy(self.state)
+        external = {f"image_{i + 1}": torch.rand(2, 15 + i, 25 + i, 3) for i in range(6)}
+        result = self.run_node(**external)
+        for index in range(6):
+            self.assertIs(result[index], external[f"image_{index + 1}"])
+        self.assertEqual(len(result[-1]), 8)
+        for actual, name in zip(result[-1], [*names, extra, names[0]]):
+            self.assertIs(actual, self.originals[name])
+        self.assertEqual(self.state, before)
+        restored = self.run_node()
+        for index, name in enumerate(names):
+            self.assertIs(restored[index], self.originals[name])
+
+    def test_external_input_works_with_empty_stored_slot_without_entering_list(self):
+        image = torch.rand(1, 30, 40, 3)
+        result = self.run_node(image_4=image)
+        self.assertIs(result[3], image)
+        self.assertEqual(result[:3], (None,) * 3)
+        self.assertEqual(result[4:6], (None,) * 2)
+        self.assertIsInstance(result[-1][0], Blocker)
+        self.assertEqual(self.load_calls, [])
+
+    def test_connected_none_does_not_restore_stored_reference(self):
+        name = self.add_image("stored.png")
+        self.state["slots"][0]["file"] = name
+        result = self.run_node(image_1=None)
+        self.assertIsNone(result[0])
+        self.assertIs(result[-1][0], self.originals[name])
+        self.assertIs(self.run_node()[0], self.originals[name])
+
+    def test_bypass_still_suppresses_external_input_and_skips_its_upstream_request(self):
+        self.state["slots"][1] = {"file": "missing.png", "enabled": False}
+        other = torch.rand(1, 17, 23, 3)
+        result = self.run_node(image_2=torch.rand(1, 31, 47, 3), image_3=other)
+        self.assertIsNone(result[1])
+        self.assertIs(result[2], other)
+        self.assertIsInstance(result[-1][0], Blocker)
+        self.assertEqual(self.load_calls, [])
+        self.assertEqual(self.node.check_lazy_status(json.dumps(self.state), image_2=None, image_3=None), ["image_3"])
+        self.assertEqual(self.node.check_lazy_status(json.dumps(self.state), image_2=None, image_3=other), [])
+        self.assertEqual(self.node.check_lazy_status(json.dumps(self.state)), [])
+
+    def test_resize_external_batch_preserves_frames_and_internal_list(self):
+        name = self.add_image("stored.png", 21, 37)
+        self.state["slots"][0]["file"] = name
+        self.state.update(resize=True, megapixels=0.02)
+        external = torch.rand(3, 60, 120, 3)
+        before = external.clone()
+        result = self.run_node(image_1=external)
+        self.assertEqual(tuple(result[0].shape), (3, 100, 200, 3))
+        self.assertTrue(torch.equal(external, before))
+        self.assertIs(result[-1][0], self.originals[name])
+        self.state["downscale_only"] = True
+        self.assertIs(self.run_node(image_1=external)[0], external)
+
+    def test_fingerprinting_accepts_external_inputs_and_still_tracks_internal_files(self):
+        name = self.add_image("stored.png")
+        self.state["slots"][0]["file"] = name
+        saved = json.dumps(self.state)
+        before = self.node.IS_CHANGED(saved, image_1=None, image_6=None)
+        self.assertEqual(before, self.node.IS_CHANGED(saved))
+        (self.root / "input" / name).write_bytes(b"changed internal image")
+        self.assertNotEqual(before, self.node.IS_CHANGED(saved, image_1=None))
+
+    def test_override_keeps_validation_of_active_internal_list_files(self):
+        self.state["slots"][0]["file"] = "missing.png"
+        self.assertIn("Image 1", self.node.VALIDATE_INPUTS(json.dumps(self.state)))
+        with self.assertRaisesRegex(ValueError, "Image 1.*missing.png"):
+            self.run_node(image_1=torch.rand(1, 10, 10, 3))
 
     def test_mixed_sizes_order_and_pixel_preservation(self):
         names = [self.add_image("portrait.png", 40, 80), self.add_image("landscape.png", 80, 40),

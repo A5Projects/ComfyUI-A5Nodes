@@ -136,6 +136,7 @@ jobs:
           node --check web/a5only_scale_to_total_pixels.js
           node --check web/a5prompt_database.js
           node --check web/a5scale_to_total_pixels_safe.js
+          node --check web/a5_universal_latent_presets.js
           node --check web/clip_prompt_enhancer.js
           node --check web/lmstudio_prompt_enhancer.js
           node --check web/prompt_history_session.js
@@ -150,6 +151,7 @@ jobs:
           node tests/test_clip_prompt_history.mjs
           node tests/test_lmstudio_prompt_history.mjs
           node tests/test_scale_frontend.mjs
+          node tests/test_latent_presets_frontend.mjs
           node tests/test_multi_image_state.mjs
           node tests/test_multi_image_frontend.mjs
           node tests/test_snippet_frontend.mjs

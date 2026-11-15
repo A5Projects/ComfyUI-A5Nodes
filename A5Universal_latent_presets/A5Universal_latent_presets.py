@@ -1,3 +1,5 @@
+import math
+
 import torch
 import comfy.model_management
 
@@ -12,6 +14,21 @@ LATENT_TYPES = (
     LATENT_TYPE_HIDREAM,
 )
 
+# Match the scale/padding node's MPx convention. Automatic sizes use a
+# 32-pixel grid, also suitable for H3 Image's spatial patching.
+PIXELS_PER_MEGAPIXEL = 1024 * 1024
+ASPECT_RATIOS = {
+    "1:1 (Square)": (1, 1),
+    "16:9 (Widescreen)": (16, 9),
+    "21:9 (Ultrawide)": (21, 9),
+    "3:2 (Photo)": (3, 2),
+    "4:3 (Standard)": (4, 3),
+    "5:4": (5, 4),
+}
+DEFAULT_ASPECT_RATIO = "1:1 (Square)"
+
+# Kept for old API prompts and connected preset inputs, not shown as a
+# resolution dropdown on new nodes. Saved UI workflows migrate in the JS.
 PRESETS = (
     ("1MP", "1:1", 1024, 1024),
     ("1MP", "16:9", 1344, 768),
@@ -60,29 +77,57 @@ def resolve_dimension(value, preset_value, name):
     return value if value > 0 else preset_value
 
 
+def megapixel_dimensions(megapixels, aspect_ratio):
+    megapixels = float(megapixels)
+    if not math.isfinite(megapixels) or not 0 < megapixels <= 256:
+        raise ValueError("Megapixels must be a positive, finite number no greater than 256.")
+    if aspect_ratio not in ASPECT_RATIOS:
+        raise ValueError(f"Unknown aspect ratio: {aspect_ratio}")
+    rw, rh = ASPECT_RATIOS[aspect_ratio]
+    area = megapixels * PIXELS_PER_MEGAPIXEL
+    width = max(32, round(math.sqrt(area * rw / rh) / 32) * 32)
+    height = max(32, round(math.sqrt(area * rh / rw) / 32) * 32)
+    return width, height
+
+
 class A5Universal_latent_presets:
     """
     A5Universal_latent_presets
     """
 
     DESCRIPTION = (
-        "Creates an empty latent from shared resolution presets, with a "
-        "latent type selector for Flux 2, SD3-compatible models, and "
-        "HiDream-O1 pixel-space workflows. Width and height values above "
-        "0 override the selected preset."
+        "Creates an empty latent from megapixels and an aspect ratio. "
+        "1 MPx = 1024 x 1024 pixels; automatic dimensions round to multiples of 32. "
+        "Flux 2 also supports Flux.3. Standard ComfyUI samplers adapt the "
+        "SD3-compatible option for MiniMax H3 Image. HiDream-O1 uses pixel space. "
+        "Width and height values above 0 override their respective dimensions."
     )
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "latent_type": (LATENT_TYPES, {"default": LATENT_TYPE_FLUX2}),
-                "preset": (PRESET_LABELS, {"default": "1MP | 1:1 | 1024 x 1024"}),
+                "latent_type": (LATENT_TYPES, {"default": LATENT_TYPE_FLUX2,
+                    "tooltip": "Flux 2: also Flux.3. SD3 / Flux.1 / Qwen / Chroma: "
+                    "also MiniMax H3 Image through standard ComfyUI samplers."}),
                 "width": ("INT", {"default": 0, "min": 0, "max": 16384, "step": 1}),
                 "height": ("INT", {"default": 0, "min": 0, "max": 16384, "step": 1}),
                 "invert": ("BOOLEAN", {"default": False}),
                 "batch_size": ("INT", {"default": 1, "min": 1, "max": 4096}),
-            }
+            },
+            # Optional so existing API prompts with only 'preset' still validate.
+            "optional": {
+                "megapixels": ("FLOAT", {
+                    "default": 1.0, "min": 4096 / PIXELS_PER_MEGAPIXEL,
+                    "max": 256.0, "step": 0.1, "round": False,
+                    "tooltip": "Target MPx (1 MPx = 1024 x 1024 pixels). "
+                    "Supports 8, 16, and custom values. Automatic sizes round to multiples of 32.",
+                }),
+                "aspect_ratio": (tuple(ASPECT_RATIOS), {"default": DEFAULT_ASPECT_RATIO,
+                    "tooltip": "Use invert to swap landscape and portrait."}),
+                "preset": (PRESET_LABELS, {"forceInput": True,
+                    "tooltip": "Legacy preset input for existing workflows only."}),
+            },
         }
 
     RETURN_TYPES = ("LATENT", "INT", "INT")
@@ -90,8 +135,16 @@ class A5Universal_latent_presets:
     FUNCTION = "generate"
     CATEGORY = "Flux 2/Latents"
 
-    def generate(self, latent_type, preset, width, height, invert, batch_size):
-        preset_width, preset_height = PRESET_SIZES[preset]
+    def generate(self, latent_type, preset=None, width=0, height=0, invert=False,
+                 batch_size=1, megapixels=1.0, aspect_ratio=DEFAULT_ASPECT_RATIO):
+        if latent_type not in LATENT_TYPES:
+            raise ValueError(f"Unknown latent type: {latent_type}")
+        if preset is not None:
+            # Do not recalculate old fixed sizes: some were deliberately rounded
+            # differently from the new continuous megapixel sizing.
+            preset_width, preset_height = PRESET_SIZES[preset]
+        else:
+            preset_width, preset_height = megapixel_dimensions(megapixels, aspect_ratio)
         width = resolve_dimension(width, preset_width, "Width")
         height = resolve_dimension(height, preset_height, "Height")
 

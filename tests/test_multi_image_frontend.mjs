@@ -98,7 +98,10 @@ source = source.replace('import { app, ComfyApp } from "../../scripts/app.js";',
 await import(dataURL(source));
 
 function makeNode(state = defaultState()) {
-    const node = { outputs: Array.from({ length: 7 }, () => ({ links: [42] })),
+    const node = { comfyClass: "A5MultiImageLoad", inputs: [],
+        outputs: Array.from({ length: 7 }, () => ({ links: [42] })),
+        addInput(name, type) { const input = { name, type, link: null }; this.inputs.push(input); return input; },
+        onConnectionsChange() { return "previous connection callback"; },
         graph: { beforeChange() {}, afterChange() {} },
         addDOMWidget(name, type, root, options) {
             this.root = root;
@@ -109,6 +112,7 @@ function makeNode(state = defaultState()) {
     };
     const { widget } = extension.getCustomWidgets().A5_MULTI_IMAGE_STATE(node, "state", ["STRING", { default: JSON.stringify(state) }]);
     node.widget = widget;
+    extension.nodeCreated(node);
     return node;
 }
 const read = node => JSON.parse(node.widget.value);
@@ -124,6 +128,57 @@ const settle = async node => {
 const unrelated = { name: "LoadImage", input: { required: { state: ["STRING"] } } };
 extension.beforeRegisterNodeDef(null, unrelated);
 assert.equal(unrelated.input.required.state[0], "STRING");
+
+// Connections override only the reference UI; the saved file/state never changes.
+const connectedState = defaultState();
+connectedState.slots[0].file = "stored.png";
+const connected = makeNode(connectedState);
+const storedPreviewURL = tiles(connected)[0].querySelectorAll("img")[0].src;
+const storedValue = connected.widget.value;
+assert.deepEqual(connected.inputs.map(input => [input.name, input.type, input.label]),
+    Array.from({ length: 6 }, (_, i) => [`image_${i + 1}`, "IMAGE", String(i + 1)]));
+for (let index = 0; index < 6; index++) {
+    connected.inputs[index].link = index;
+    assert.equal(connected.onConnectionsChange(1, index, true), "previous connection callback");
+    const tile = tiles(connected)[index];
+    assert.ok(tile.classList.contains("is-overridden"));
+    assert.equal(tile.querySelectorAll(".a5-multi-external")[0].hidden, false);
+    assert.match(tile.querySelectorAll(".a5-multi-preview")[0].title, /external input/);
+    assert.equal(connected.widget.value, storedValue, "connecting must not overwrite stored filenames or controls");
+    connected.inputs[index].link = null;
+    connected.onConnectionsChange(1, index, false);
+    assert.equal(tile.classList.contains("is-overridden"), false);
+    assert.equal(tile.querySelectorAll(".a5-multi-external")[0].hidden, true);
+}
+assert.equal(tiles(connected)[0].querySelectorAll("img")[0].src, storedPreviewURL);
+connected.inputs[4].link = 22;
+connected.onConnectionsChange(1, 4, true);
+const connectedEnable = tiles(connected)[4].querySelectorAll("input")[0];
+connectedEnable.checked = false; connectedEnable.dispatch("change");
+assert.ok(tiles(connected)[4].classList.contains("is-bypassed"));
+assert.ok(tiles(connected)[4].classList.contains("is-overridden"));
+assert.equal(connected.outputs[4].label, "5 · bypass", "bypass labels also work when the stored slot is empty");
+assert.deepEqual(connected.outputs[4].links, [42]);
+
+class ConfiguredNode {
+    onConfigure(saved) { this.inputs = structuredClone(saved.inputs); return "previous configure callback"; }
+}
+const ownDefinition = { name: "A5MultiImageLoad", input: { required: { state: ["STRING"] } } };
+extension.beforeRegisterNodeDef(ConfiguredNode, ownDefinition);
+assert.equal(ownDefinition.input.required.state[0], "A5_MULTI_IMAGE_STATE");
+const savedState = connected.widget.value;
+assert.equal(ConfiguredNode.prototype.onConfigure.call(connected, { inputs: [] }), "previous configure callback");
+assert.equal(connected.inputs.length, 6, "old workflows with no inputs gain the six optional sockets");
+assert.equal(connected.widget.value, savedState);
+assert.equal(tiles(connected)[4].classList.contains("is-overridden"), false);
+const savedInputs = structuredClone(connected.inputs);
+savedInputs[0].link = 75;
+ConfiguredNode.prototype.onConfigure.call(connected, { inputs: savedInputs });
+assert.equal(connected.inputs.length, 6, "workflow loading must not duplicate existing sockets");
+assert.equal(connected.inputs[0].link, 75);
+assert.ok(tiles(connected)[0].classList.contains("is-overridden"));
+assert.deepEqual(connected.outputs.map(output => output.links), Array.from({ length: 7 }, () => [42]));
+connected.onRemoved();
 
 // Navigation works directly from the filename row, without opening a dialog.
 const navigationState = defaultState();
@@ -178,6 +233,7 @@ assert.equal(menu().style.left, "624px", "menu stays inside the viewport at any 
 assert.equal(menuItem("Paste image").disabled, false);
 assert.equal(menuItem("Copy image").disabled, true);
 assert.equal(menuItem("Copy (Clipspace)").disabled, true);
+assert.equal(menuItem("Paste (Clipspace)").disabled, true, "empty Clipspace cannot clear a slot");
 assert.equal(document.body.querySelectorAll("dialog").length, 0);
 clipboardItems = [{ types: ["text/html", "image/png"], getType: async () => file("clipboard.png") }];
 let releaseRead;
@@ -202,6 +258,49 @@ assert.equal(__multiComfyApp.clipspace.imgs.length, 1);
 assert.deepEqual(__multiComfyApp.clipspace.images, [{ filename: "pasted-image.png", subfolder: "uploads", type: "input" }]);
 assert.equal(__multiComfyApp.clipspace.widgets[0].value, "uploads/pasted-image.png");
 assert.equal(contextNode.widget.value, beforeCopy, "copy actions leave workflow state intact");
+
+// Each slot pastes the selected Clipspace image without changing its neighbors or wiring.
+const clipspaceState = defaultState();
+clipspaceState.slots[3].enabled = false;
+clipspaceState.extras = ["keep-extra.png"];
+const clipspaceNode = makeNode(clipspaceState);
+const uploadsBeforeClipspace = requests.length;
+for (let index = 0; index < 6; index++) {
+    const beforePaste = read(clipspaceNode);
+    tiles(clipspaceNode)[index].dispatch("contextmenu");
+    assert.equal(menuItem("Paste (Clipspace)").disabled, false, "paste works in empty slots");
+    menuItem("Paste (Clipspace)").click();
+    const expected = structuredClone(beforePaste);
+    expected.slots[index].file = "uploads/pasted-image.png";
+    assert.deepEqual(read(clipspaceNode), expected);
+    assert.deepEqual(clipspaceNode.outputs[index].links, [42]);
+}
+__multiComfyApp.clipspace = { selectedIndex: 1, img_paste_mode: "all", images: [
+    { filename: "first.png", type: "input" },
+    { filename: "chosen.png", subfolder: "renders", type: "output" },
+] };
+tiles(clipspaceNode)[3].dispatch("contextmenu");
+menuItem("Paste (Clipspace)").click();
+assert.deepEqual(read(clipspaceNode).slots[3], { file: "renders/chosen.png [output]", enabled: false });
+assert.equal(read(clipspaceNode).slots[4].file, "uploads/pasted-image.png", "per-slot paste uses one selected image even in Clipspace all mode");
+assert.deepEqual(read(clipspaceNode).extras, ["keep-extra.png"]);
+__multiComfyApp.clipspace = { selectedIndex: 1, imgs: [{ src: "/view?filename=first.png&type=input" },
+    { src: "/view?filename=chosen%20preview.png&subfolder=previews&type=temp&preview=webp" }] };
+tiles(clipspaceNode)[2].dispatch("contextmenu");
+menuItem("Paste (Clipspace)").click();
+assert.equal(read(clipspaceNode).slots[2].file, "previews/chosen preview.png [temp]");
+__multiComfyApp.clipspace = { widgets: [{ name: "image", value: "pending-preview.png" }] };
+tiles(clipspaceNode)[0].dispatch("contextmenu");
+menuItem("Paste (Clipspace)").click();
+assert.equal(read(clipspaceNode).slots[0].file, "pending-preview.png");
+assert.equal(requests.length, uploadsBeforeClipspace, "Clipspace server references do not upload duplicate files");
+const beforeEmptyClipspace = clipspaceNode.widget.value;
+__multiComfyApp.clipspace = null;
+tiles(clipspaceNode)[0].dispatch("contextmenu");
+assert.equal(menuItem("Paste (Clipspace)").disabled, true);
+menuItem("Paste (Clipspace)").click();
+assert.equal(clipspaceNode.widget.value, beforeEmptyClipspace);
+clipspaceNode.onRemoved();
 
 // Escape restores slot focus for native Ctrl+V even when that slot is empty.
 tiles(contextNode)[2].dispatch("contextmenu");

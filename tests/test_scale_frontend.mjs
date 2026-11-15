@@ -4,7 +4,8 @@ import vm from "node:vm";
 import test from "node:test";
 
 const source = readFileSync(new URL("../web/a5scale_to_total_pixels_safe.js", import.meta.url), "utf8")
-    .replace(/^import .*;\r?$/gm, "");
+    .replace(/^import .*;\r?$/gm, "")
+    .replace('import("../../extensions/core/widgetInputs.js")', "loadLegacyWidgetInputs()");
 const defaults = {
     dimension_rule: "Multi16", aspect_ratio: "disabled",
     scale_policy: "both", upscale_method: "lanczos", width_override: 0, height_override: 0,
@@ -12,16 +13,25 @@ const defaults = {
     padding_color: "#808080", megapixels: 1,
 };
 
-function harness() {
+async function harness({ modern = true, legacy = "available" } = {}) {
     let extension;
+    const configCalls = [];
+    const legacyLoads = [];
+    const warnings = [];
+    const configureWidget = (input, config) => configCalls.push({ input, config });
     const events = new Map();
     const nodes = new Map();
     const graph = { links: {}, getNodeById: (id) => nodes.get(id) };
     const context = vm.createContext({
         app: { registerExtension(value) { extension = value; } },
         api: { addEventListener(name, callback) { events.set(name, callback); } },
-        setWidgetConfig() {},
-        console,
+        comfyAPI: modern ? { widgetInputs: { setWidgetConfig: configureWidget } } : undefined,
+        async loadLegacyWidgetInputs() {
+            legacyLoads.push(true);
+            if (legacy === "unavailable") throw new Error("Legacy module missing");
+            return legacy === "missing-helper" ? {} : { setWidgetConfig: configureWidget };
+        },
+        console: { ...console, warn: (...args) => warnings.push(args) },
     });
     vm.runInContext(source, context);
     class Node {
@@ -41,6 +51,7 @@ function harness() {
             this.onNodeCreated();
         }
         addOutput(name, type) { this.outputs.push({ name, type, links: null }); }
+        addInput(name, type, extra = {}) { this.inputs.push({ name, type, link: null, ...extra }); }
         removeInput(index) { this.inputs.splice(index, 1); }
         addCustomWidget(widget) { this.widgets.push(widget); }
         addWidget(type, name, value, callback, options) {
@@ -53,7 +64,10 @@ function harness() {
         setDirtyCanvas() {}
         configure(config) {
             if (config.outputs) this.outputs = structuredClone(config.outputs);
-            if (config.inputs) this.inputs = structuredClone(config.inputs);
+            // Like core, restore cables by slot index onto the existing inputs.
+            config.inputs?.forEach((input, index) => {
+                if (this.inputs[index]) this.inputs[index].link = input.link;
+            });
             Object.assign(this.properties, config.properties);
             config.widgets_values?.forEach((value, index) => {
                 if (this.widgets[index]) this.widgets[index].value = value;
@@ -64,7 +78,8 @@ function harness() {
             }
         }
     }
-    extension.beforeRegisterNodeDef(Node, { name: "A5scale_to_total_pixels_safe" });
+    await extension.beforeRegisterNodeDef(Node, { name: "A5scale_to_total_pixels_safe",
+        input: { required: {}, optional: { image: ["IMAGE"], target_total_pixels: ["INT"] } } });
     extension.setup();
     const node = new Node();
     const widget = (name) => node.widgets.find((item) => item.name === name);
@@ -77,7 +92,7 @@ function harness() {
         node.inputs[0].link = 10;
         node.onConnectionsChange();
     };
-    return { node, Node, nodes, graph, widget, set, changed, connect };
+    return { node, Node, nodes, graph, widget, set, changed, connect, configCalls, legacyLoads, warnings };
 }
 
 const message = (blank) => ({
@@ -85,8 +100,8 @@ const message = (blank) => ({
     blank_image: [blank], latent_width: [1032], latent_height: [584],
 });
 
-test("blank mode enables its color picker, including saved stretch", () => {
-    const { set, widget } = harness();
+test("blank mode enables its color picker, including saved stretch", async () => {
+    const { set, widget } = await harness();
     set("width_override", 1025);
     set("aspect_handling", "stretch img");
     assert.equal(widget("megapixels").disabled, false);
@@ -102,16 +117,16 @@ test("blank mode enables its color picker, including saved stretch", () => {
     assert.equal(widget("aspect_ratio").disabled, true);
 });
 
-test("preset-only blank generation keeps automatic size settings", () => {
-    const { set, widget } = harness();
+test("preset-only blank generation keeps automatic size settings", async () => {
+    const { set, widget } = await harness();
     set("aspect_ratio", "1:1 (Square)");
     assert.equal(widget("megapixels").disabled, false);
     assert.equal(widget("dimension_rule").disabled, false);
     assert.equal(widget("scale_policy").disabled, true);
 });
 
-test("live image restores original control states", () => {
-    const { connect, set, widget } = harness();
+test("live image restores original control states", async () => {
+    const { connect, set, widget } = await harness();
     connect({ id: 2, mode: 0, inputs: [], outputs: [{ type: "IMAGE" }] });
     assert.equal(widget("upscale_method").disabled, false);
     assert.equal(widget("scale_policy").disabled, false);
@@ -123,8 +138,8 @@ test("live image restores original control states", () => {
     assert.equal(widget("padding_color").disabled, false);
 });
 
-test("bypassed load image and bypass chains resolve without an image", () => {
-    const { node, connect, set, widget, changed, graph, nodes } = harness();
+test("bypassed load image and bypass chains resolve without an image", async () => {
+    const { node, connect, set, widget, changed, graph, nodes } = await harness();
     const loader = { id: 2, mode: 0, inputs: [], outputs: [{ type: "IMAGE" }] };
     connect(loader);
     set("width_override", 100);
@@ -146,8 +161,8 @@ test("bypassed load image and bypass chains resolve without an image", () => {
     assert.equal(widget("megapixels").disabled, false);
 });
 
-test("execution and cached execution restore authoritative labels", () => {
-    const { node, set, connect, widget } = harness();
+test("execution and cached execution restore authoritative labels", async () => {
+    const { node, set, connect, widget } = await harness();
     connect({ id: 2, mode: 0, inputs: [], outputs: [{ type: "IMAGE" }] });
     set("width_override", 1025);
     node.onExecuted(message(true));
@@ -165,8 +180,8 @@ test("execution and cached execution restore authoritative labels", () => {
     assert.equal(widget("megapixels").disabled, true);
 });
 
-test("upstream changes clear stale labels but unrelated changes retain them", () => {
-    const { node, connect, changed } = harness();
+test("upstream changes clear stale labels but unrelated changes retain them", async () => {
+    const { node, connect, changed } = await harness();
     const loader = { id: 2, mode: 0, inputs: [], widgets: [{ name: "image", value: "one.png" }] };
     connect(loader);
     node.onExecuted(message(false));
@@ -177,8 +192,8 @@ test("upstream changes clear stale labels but unrelated changes retain them", ()
     assert.equal(node.outputs[1].label, "width");
 });
 
-test("old workflows append latent without moving existing output links", () => {
-    const { node, widget } = harness();
+test("old workflows append latent without moving existing output links", async () => {
+    const { node, widget } = await harness();
     const originalOutputs = node.outputs.slice(0, 4).map((output, index) => ({ ...output, links: [50 + index] }));
     const config = {
         outputs: originalOutputs,
@@ -205,7 +220,7 @@ test("old workflows append latent without moving existing output links", () => {
     assert.equal(widget("megapixels").value, 0.75);
 });
 
-test("legacy 7, 8 and 12 widget layouts still migrate", () => {
+test("legacy 7, 8 and 12 widget layouts still migrate", async () => {
     const cases = [
         [786432, "mul16", "both", "lanczos", 1024, 768, "off"],
         [786432, "mul16", "round", "lanczos", 1024, 768, "off", "both"],
@@ -213,7 +228,7 @@ test("legacy 7, 8 and 12 widget layouts still migrate", () => {
             "off", "a5_aspect_mismatch_divider", "stretch", "center", "#123456"],
     ];
     for (const values of cases) {
-        const { node, widget } = harness();
+        const { node, widget } = await harness();
         node.configure({ widgets_values: values });
         assert.equal(widget("aspect_ratio").value, "disabled");
         assert.equal(widget("dimension_rule").value, "Multi16");
@@ -224,8 +239,8 @@ test("legacy 7, 8 and 12 widget layouts still migrate", () => {
     }
 });
 
-test("megapixels is the first widget and new nodes have no legacy socket", () => {
-    const { node } = harness();
+test("megapixels is the first widget and new nodes have no legacy socket", async () => {
+    const { node } = await harness();
     assert.equal(node.widgets[0].name, "megapixels");
     assert.equal(node.widgets[0].value, 1);
     assert.equal(node.widgets[0].options.precision, 3);
@@ -234,8 +249,8 @@ test("megapixels is the first widget and new nodes have no legacy socket", () =>
     assert.deepEqual(node.inputs.map((input) => input.name), ["image"]);
 });
 
-test("old latent name migrates in place with all output links preserved", () => {
-    const { node } = harness();
+test("old latent name migrates in place with all output links preserved", async () => {
+    const { node } = await harness();
     const outputs = node.outputs.map((output, index) => ({ ...output, links: [index + 10] }));
     outputs[4].name = "latent";
     outputs[4].label = "1032x584 latent";
@@ -246,9 +261,9 @@ test("old latent name migrates in place with all output links preserved", () => 
     outputs.forEach((output, index) => assert.deepEqual(node.outputs[index].links, output.links));
 });
 
-test("pixel targets migrate exactly and save/reload never converts them twice", () => {
+test("pixel targets migrate exactly and save/reload never converts them twice", async () => {
     for (const pixels of [4096, 400000, 786432, 2000000, 2000001, 268435456]) {
-        const { node, widget } = harness();
+        const { node, widget } = await harness();
         node.configure({ properties: { unrelated: true },
             widgets_values: [pixels, "Multi16", "both", "lanczos", 0, 0, "on"] });
         assert.equal(widget("megapixels").value * 1024 * 1024, pixels);
@@ -261,8 +276,8 @@ test("pixel targets migrate exactly and save/reload never converts them twice", 
     }
 });
 
-test("named widget values migrate from pixels and retain existing megapixels", () => {
-    const { node, widget } = harness();
+test("named widget values migrate from pixels and retain existing megapixels", async () => {
+    const { node, widget } = await harness();
     node.configure({ widgets_values_named: { target_total_pixels: 2000000, padding_color: "#123456" } });
     assert.equal(widget("megapixels").value, 2000000 / (1024 * 1024));
     assert.equal(widget("padding_color").value, "#123456");
@@ -270,8 +285,8 @@ test("named widget values migrate from pixels and retain existing megapixels", (
     assert.equal(widget("megapixels").value, 0.4);
 });
 
-test("legacy connected INT input remains in pixels and takes precedence", () => {
-    const { node, widget } = harness();
+test("legacy connected INT input remains in pixels and takes precedence", async () => {
+    const { node, widget } = await harness();
     node.configure({
         inputs: [{ name: "image", type: "IMAGE", link: null },
             { name: "target_total_pixels", type: "INT", link: 42, widget: { name: "target_total_pixels" } }],
@@ -291,8 +306,8 @@ test("legacy connected INT input remains in pixels and takes precedence", () => 
     assert.equal(widget("target_total_pixels").serializeValue(), undefined);
 });
 
-test("removed nodes are no longer tracked", () => {
-    const { node, connect, changed } = harness();
+test("removed nodes are no longer tracked", async () => {
+    const { node, connect, changed } = await harness();
     const loader = { id: 2, mode: 0, inputs: [] };
     connect(loader);
     node.onExecuted(message(false));
@@ -301,3 +316,56 @@ test("removed nodes are no longer tracked", () => {
     changed();
     assert.equal(node.outputs[1].label, "1026 width");
 });
+
+test("core slot-index restoration preserves pixel and image cables across reloads", async () => {
+    const { node, widget } = await harness();
+    // A removed legacy socket must return at its saved index before core
+    // applies links; simply fixing the inputs afterwards moves existing cables.
+    const inputs = [
+        { name: "target_total_pixels", type: "INT", link: 42, widget: { name: "target_total_pixels" } },
+        { name: "image", type: "IMAGE", link: 99 },
+    ];
+    node.configure({ inputs, widgets_values: [2000001, "Multi16", "both", "lanczos", 0, 0, "on"] });
+    assert.deepEqual(Array.from(node.inputs, input => [input.name, input.link]),
+        [["target_total_pixels", 42], ["image", 99]]);
+    assert.equal(widget("target_total_pixels").serializeValue(), 2000001);
+    const saved = { inputs: structuredClone(node.inputs), properties: structuredClone(node.properties),
+        widgets_values: node.widgets.filter(item => item.serialize !== false).map(item => item.value) };
+    node.configure(saved);
+    assert.deepEqual(Array.from(node.inputs, input => [input.name, input.link]),
+        [["target_total_pixels", 42], ["image", 99]]);
+    assert.equal(widget("target_total_pixels").serializeValue(), 2000001);
+});
+
+for (const scenario of [
+    { name: "current frontend", modern: true, legacy: "unavailable", loads: 0, configured: true },
+    { name: "older frontend", modern: false, legacy: "available", loads: 1, configured: true },
+    { name: "missing legacy module", modern: false, legacy: "unavailable", loads: 1, configured: false },
+    { name: "missing legacy helper", modern: false, legacy: "missing-helper", loads: 1, configured: false },
+]) {
+    test(`widget API compatibility: ${scenario.name}`, async () => {
+        const { node, widget, configCalls, legacyLoads, warnings } = await harness(scenario);
+        node.configure({
+            inputs: [{ name: "image", type: "IMAGE", link: null },
+                { name: "target_total_pixels", type: "INT", link: 42,
+                    widget: { name: "target_total_pixels" } }],
+            widgets_values: [2000001, "Multi16", "both", "lanczos", 0, 0, "on"],
+        });
+        node.onConnectionsChange();
+        assert.equal(legacyLoads.length, scenario.loads);
+        assert.equal(warnings.length, scenario.configured ? 0 : 1);
+        assert.equal(configCalls.length, scenario.configured ? 1 : 0);
+        if (scenario.configured) {
+            assert.equal(configCalls[0].input, node.inputs[1]);
+            assert.deepEqual(JSON.parse(JSON.stringify(configCalls[0].config)),
+                ["INT", { default: 2000001, min: 4096, max: 268435456, step: 1 }]);
+        }
+        assert.equal(node.inputs[1].link, 42);
+        assert.equal(widget("target_total_pixels").serializeValue(), 2000001);
+        assert.equal(widget("megapixels").disabled, true);
+        node.inputs[1].link = null;
+        node.onConnectionsChange();
+        assert.equal(widget("megapixels").disabled, false);
+        assert.equal(widget("target_total_pixels").serializeValue(), undefined);
+    });
+}

@@ -1,6 +1,22 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { setWidgetConfig } from "../../extensions/core/widgetInputs.js";
+
+let setWidgetConfig;
+
+async function resolveWidgetConfig() {
+    // Current frontends expose this internal helper without loading the
+    // deprecated extension shim. Keep the import only for older frontends.
+    const current = globalThis.comfyAPI?.widgetInputs?.setWidgetConfig;
+    if (typeof current === "function") return current;
+    try {
+        const legacy = await import("../../extensions/core/widgetInputs.js");
+        if (typeof legacy.setWidgetConfig === "function") return legacy.setWidgetConfig;
+    } catch {
+        // Ordinary nodes and typed input links can still work without the helper.
+    }
+    console.warn("A5 scale/pad: widget configuration API is unavailable; legacy Primitive connections may need to be recreated.");
+    return null;
+}
 
 const NODE_ID = "A5scale_to_total_pixels_safe";
 const COLOR_PICK_BUTTON = "pick_padding_color";
@@ -472,11 +488,29 @@ function ensureLegacyPixelWidget(node, input) {
         widget.serializeValue = () => hasLinkedInput(node, "target_total_pixels")
             ? widget.value : undefined;
     }
-    if (!input.__a5LegacyPixelWidget) {
-        input.widget ??= { name: "target_total_pixels" };
-        input.__a5LegacyPixelWidget = true;
+    input.widget ??= { name: "target_total_pixels" };
+    if (!input.__a5LegacyPixelWidget && typeof setWidgetConfig === "function") {
         setWidgetConfig(input, ["INT", { default: widget.value, min: 4096, max: 268435456, step: 1 }]);
+        input.__a5LegacyPixelWidget = true;
     }
+}
+
+function restoreInputOrder(node, config, nodeData) {
+    if (!Array.isArray(config.inputs)) return;
+    // Core restores link slots by index. Recreate the old pixel socket and
+    // restore saved ordering before configure can attach its cable elsewhere.
+    for (const input of config.inputs) {
+        if (node.inputs?.some((item) => item.name === input.name)) continue;
+        const spec = nodeData.input.required?.[input.name] ?? nodeData.input.optional?.[input.name];
+        if (spec) node.addInput(input.name, Array.isArray(spec[0]) ? "COMBO" : spec[0],
+            input.widget ? { widget: { ...input.widget } } : {});
+    }
+    const inputs = node.inputs ?? [];
+    const names = new Set(config.inputs.map((input) => input.name));
+    node.inputs = [
+        ...config.inputs.map((input) => inputs.find((item) => item.name === input.name)).filter(Boolean),
+        ...inputs.filter((input) => !names.has(input.name)),
+    ];
 }
 
 function migrateMegapixelsConfig(config) {
@@ -931,10 +965,11 @@ app.registerExtension({
             }
         });
     },
-    beforeRegisterNodeDef(nodeType, nodeData) {
+    async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_ID) {
             return;
         }
+        setWidgetConfig = await resolveWidgetConfig();
 
         const originalOnNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
@@ -954,6 +989,7 @@ app.registerExtension({
         const originalConfigure = nodeType.prototype.configure;
         nodeType.prototype.configure = function (config, ...args) {
             const migratedConfig = migrateMegapixelsConfig(migrateBasicWidgetLayout(config));
+            restoreInputOrder(this, migratedConfig, nodeData);
             this.__a5RestoringConfig = true;
             let result;
             try {

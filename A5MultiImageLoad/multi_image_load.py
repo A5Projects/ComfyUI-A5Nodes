@@ -106,12 +106,13 @@ class A5MultiImageLoad:
     RETURN_NAMES = ("image_1", "image_2", "image_3", "image_4", "image_5", "image_6", "image_list")
     OUTPUT_IS_LIST = (False,) * 6 + (True,)
     OUTPUT_TOOLTIPS = tuple(
-        f"Reference {i}: optionally resized; None when empty or bypassed."
+        f"Reference {i}: connected input overrides the stored image; optionally resized; None when empty or bypassed."
         for i in range(1, 7)
     ) + ("Original images, one per list item: active slots then extras. Never resized.",)
     DESCRIPTION = (
         "Six compact image loaders with independent bypass and optional reference resizing. "
-        "The image list contains the original active images and extras for per-image processing. "
+        "Optional inputs temporarily override their matching reference outputs. "
+        "The image list contains only the original active stored images and extras for per-image processing. "
         "No mask or batch output. Animated files use their first frame."
     )
     SEARCH_ALIASES = ["multi image", "reference images", "image list", "load images"]
@@ -120,9 +121,22 @@ class A5MultiImageLoad:
     def INPUT_TYPES(cls):
         # A single serialized STRING keeps the API independent of the custom UI.
         # The frontend replaces only this node's state widget with the DOM grid.
-        return {"required": {"state": ("STRING", {
-            "default": json.dumps(default_state(), separators=(",", ":")),
-        })}}
+        return {
+            "required": {"state": ("STRING", {
+                "default": json.dumps(default_state(), separators=(",", ":")),
+            })},
+            "optional": {f"image_{i}": ("IMAGE", {
+                "lazy": True,
+                "tooltip": (f"Temporarily replaces reference {i}; its checkbox and resize still apply. "
+                            "Disconnect to restore the stored image. Does not affect image_list."),
+            }) for i in range(1, SLOT_COUNT + 1)},
+        }
+
+    def check_lazy_status(self, state, **external_images):
+        parsed = parse_state(state)
+        return [f"image_{index + 1}" for index, slot in enumerate(parsed["slots"])
+                if slot["enabled"] and f"image_{index + 1}" in external_images
+                and external_images[f"image_{index + 1}"] is None]
 
     @classmethod
     def VALIDATE_INPUTS(cls, state):
@@ -138,7 +152,7 @@ class A5MultiImageLoad:
         return True
 
     @classmethod
-    def IS_CHANGED(cls, state):
+    def IS_CHANGED(cls, state, **external_images):
         parsed = parse_state(state)
         digest = hashlib.sha256(state.encode("utf-8"))
         seen = set()
@@ -156,7 +170,7 @@ class A5MultiImageLoad:
                 return float("nan")
         return digest.hexdigest()
 
-    def load_images(self, state):
+    def load_images(self, state, **external_images):
         from comfy_execution.graph import ExecutionBlocker
 
         parsed = parse_state(state)
@@ -173,17 +187,19 @@ class A5MultiImageLoad:
         references = []
         collection = []
         sizes = []
-        for slot in parsed["slots"]:
-            if not slot["enabled"] or not slot["file"]:
+        for index, slot in enumerate(parsed["slots"]):
+            original = originals.get(slot["file"]) if slot["enabled"] else None
+            if original is not None:
+                collection.append(original)
+            source = external_images.get(f"image_{index + 1}", original)
+            if not slot["enabled"] or source is None:
                 references.append(None)
                 sizes.append(None)
                 continue
-            original = originals[slot["file"]]
-            collection.append(original)
-            reference = (resize_reference(original, parsed["megapixels"], parsed["downscale_only"])
-                         if parsed["resize"] else original)
+            reference = (resize_reference(source, parsed["megapixels"], parsed["downscale_only"])
+                         if parsed["resize"] else source)
             references.append(reference)
-            sizes.append({"original": [original.shape[2], original.shape[1]],
+            sizes.append({"original": [source.shape[2], source.shape[1]],
                           "output": [reference.shape[2], reference.shape[1]]})
         collection.extend(originals[filename] for filename in parsed["extras"])
         count = len(collection)

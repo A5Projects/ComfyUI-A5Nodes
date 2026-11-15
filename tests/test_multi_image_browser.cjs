@@ -2,6 +2,98 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 
+async function checkExternalInputs(page, vue) {
+    const setup = await page.evaluate(() => {
+        const node = testNode;
+        node.pos = [520, 100];
+        const source = LiteGraph.createNode('LoadImage');
+        source.pos = [100, 100];
+        testApp.graph.add(source);
+        source.widgets.find(widget => widget.name === 'image').value = multiFixtures[0];
+        const saved = testWidget.value;
+        for (let index = 0; index < 6; index++) source.connect(0, node, node.inputs.findIndex(input => input.name === `image_${index + 1}`));
+        const sink = LiteGraph.createNode('SaveImage');
+        sink.pos = [950, 100];
+        testApp.graph.add(sink);
+        node.connect(0, sink, 0);
+        window.overrideSource = source;
+        window.overrideSink = sink;
+        return { saved, labels: node.inputs.filter(input => input.type === 'IMAGE').map(input => input.label), outputLink: node.outputs[0].links[0] };
+    });
+    const overridden = page.locator('.a5-multi-tile.is-overridden:visible');
+    await page.waitForFunction(() => document.querySelectorAll('.a5-multi-tile.is-overridden').length === 6);
+    assert.equal(await overridden.count(), 6);
+    assert.deepEqual(setup.labels, ['1', '2', '3', '4', '5', '6']);
+    assert.equal(await page.evaluate(() => testWidget.value), setup.saved, 'connecting inputs leaves stored filenames intact');
+    const appearance = await page.locator('.a5-multi-tile[data-slot="0"] img').evaluate(image => ({
+        opacity: Number(getComputedStyle(image).opacity), filter: getComputedStyle(image).filter,
+        src: image.src, tooltip: image.parentElement.title,
+    }));
+    assert.ok(appearance.opacity <= 0.35);
+    assert.ok(appearance.filter.includes('grayscale'));
+    assert.match(appearance.src, /a5-context-menu/);
+    assert.match(appearance.tooltip, /bypassed/, 'existing bypass still applies to a connected input');
+    await page.getByRole('checkbox', { name: 'Enable image 6', exact: true }).uncheck();
+    assert.equal(await page.locator('.a5-multi-tile[data-slot="5"].is-overridden.is-bypassed').count(), 1);
+    assert.equal(await page.evaluate(() => testNode.outputs[5].label), '6 · bypass');
+
+    // A duplicate keeps independent internal selections; original connections stay attached.
+    const cloned = await page.evaluate(() => {
+        const clone = testNode.clone();
+        testApp.graph.add(clone);
+        const result = { inputs: clone.inputs.filter(input => input.type === 'IMAGE').length, value: clone.widgets.find(widget => widget.name === 'state').value };
+        testApp.graph.remove(clone);
+        return result;
+    });
+    assert.equal(cloned.inputs, 6);
+    assert.equal(cloned.value, await page.evaluate(() => testWidget.value));
+
+    // Save/reload includes input wires, stored images, checkboxes, and output wires.
+    const savedWorkflow = await page.evaluate(() => ({ graph: testApp.graph.serialize(),
+        nodeId: testNode.id, sourceId: overrideSource.id, value: testWidget.value }));
+    await page.evaluate(async saved => {
+        await testApp.loadGraphData(saved.graph);
+        window.testNode = testApp.graph.getNodeById(saved.nodeId);
+        window.testWidget = testNode.widgets.find(widget => widget.name === 'state');
+        window.overrideSource = testApp.graph.getNodeById(saved.sourceId);
+    }, savedWorkflow);
+    await page.waitForFunction(() => document.querySelectorAll('.a5-multi-tile.is-overridden').length === 6);
+    assert.equal(await page.evaluate(() => testWidget.value), savedWorkflow.value);
+    assert.equal(await page.evaluate(() => testNode.outputs[0].links[0]), setup.outputLink);
+
+    // Switching node renderers restores the same connection markers and checkboxes.
+    await page.evaluate(async vue => { await testApp.ui.settings.setSettingValue('Comfy.VueNodes.Enabled', !vue); }, vue);
+    await page.waitForFunction(() => document.querySelectorAll('.a5-multi-tile.is-overridden').length === 6);
+    await page.evaluate(async vue => { await testApp.ui.settings.setSettingValue('Comfy.VueNodes.Enabled', vue); }, vue);
+    await page.waitForFunction(() => document.querySelectorAll('.a5-multi-tile.is-overridden').length === 6);
+    if (process.env.MULTI_SCREENSHOT_DIR) {
+        await page.screenshot({ path: `${process.env.MULTI_SCREENSHOT_DIR}/external-inputs-${vue ? 'nodes2' : 'classic'}.png` });
+    }
+    await page.evaluate(() => {
+        for (let index = 0; index < 6; index++) testNode.disconnectInput(testNode.inputs.findIndex(input => input.name === `image_${index + 1}`));
+    });
+    await page.waitForFunction(() => !document.querySelector('.a5-multi-tile.is-overridden'));
+    assert.equal(await page.evaluate(() => testWidget.value), savedWorkflow.value, 'disconnect restores stored images without rewriting them');
+    assert.equal(await page.evaluate(() => testNode.outputs[0].links[0]), setup.outputLink);
+
+    // Simulate an older saved workflow that explicitly serialized no image inputs.
+    const legacy = await page.evaluate(() => {
+        const graph = testApp.graph.serialize();
+        const savedNode = graph.nodes.find(node => String(node.id) === String(testNode.id));
+        savedNode.inputs = [];
+        return { graph, nodeId: testNode.id };
+    });
+    await page.evaluate(async legacy => {
+        await testApp.loadGraphData(legacy.graph);
+        window.testNode = testApp.graph.getNodeById(legacy.nodeId);
+        window.testWidget = testNode.widgets.find(widget => widget.name === 'state');
+    }, legacy);
+    assert.equal(await page.evaluate(() => testNode.inputs.filter(input => input.type === 'IMAGE').length), 6);
+    assert.equal(await page.evaluate(() => testWidget.value), savedWorkflow.value);
+    assert.equal(await page.evaluate(() => testNode.outputs[0].links[0]), setup.outputLink);
+    console.log(`${vue ? 'Nodes 2.0' : 'Classic'}: six override sockets, dimmed stored previews, bypass, disconnect, duplication, reload, renderer switching and old workflow migration passed.`);
+}
+
 (async () => {
     assert.ok(process.env.COMFY_TEST_URL, 'An isolated ComfyUI test URL is required.');
     const browser = await chromium.launch({ headless: true,
@@ -94,6 +186,8 @@ const { chromium } = require('playwright');
                 const result = { file: loader.widgets.find(w => w.name === 'image').value,
                     images: testComfyApp.clipspace.images, count: testComfyApp.clipspace.imgs.length,
                     selectedIndex: testComfyApp.clipspace.selectedIndex };
+                // Copy back through the real core loader for the reverse direction.
+                testComfyApp.copyToClipspace(loader);
                 testApp.graph.remove(loader);
                 return result;
             });
@@ -102,6 +196,23 @@ const { chromium } = require('playwright');
             assert.equal(clip.images[0].filename, sourceFile);
             assert.equal(clip.count, 1); assert.equal(clip.selectedIndex, 0);
 
+            const beforeClipPaste = await page.evaluate(() => JSON.parse(testWidget.value));
+            for (const target of [3, 2]) {
+                await slot(target).click({ button: 'right' });
+                await page.getByRole('menuitem', { name: 'Paste (Clipspace)', exact: true }).click();
+                const pasted = await page.evaluate(() => JSON.parse(testWidget.value));
+                const expected = structuredClone(beforeClipPaste);
+                expected.slots[3].file = sourceFile;
+                if (target === 2) expected.slots[2].file = sourceFile;
+                assert.deepEqual(pasted, expected, 'Clipspace paste changes only the selected empty/populated slot');
+            }
+            assert.equal(filePickers, 0, 'Clipspace paste does not open a file picker');
+            assert.equal(await page.locator('dialog:visible').count(), 0);
+            await page.evaluate(() => { testComfyApp.clipspace = null; });
+            await slot(4).click({ button: 'right' });
+            assert.ok(await page.getByRole('menuitem', { name: 'Paste (Clipspace)', exact: true }).isDisabled());
+            await page.keyboard.press('Escape');
+
             await slot(3).click({ button: 'right' });
             await page.mouse.click(1150, 800);
             assert.equal(await page.locator('.a5-multi-image-menu').count(), 0, 'Outside click dismisses');
@@ -109,9 +220,11 @@ const { chromium } = require('playwright');
             if (process.env.MULTI_SCREENSHOT_DIR) {
                 await page.screenshot({ path: `${process.env.MULTI_SCREENSHOT_DIR}/context-menu-${vue ? 'nodes2' : 'classic'}.png` });
             }
+            await page.keyboard.press('Escape');
+            await checkExternalInputs(page, vue);
             await page.evaluate(() => testApp.graph.remove(testNode));
             assert.equal(await page.locator('.a5-multi-image-menu').count(), 0, 'Removing node cleans up menu');
-            console.log(`${vue ? 'Nodes 2.0' : 'Classic'}: PNG/JPEG copy, empty-slot paste, Ctrl+V, Clipspace interoperability and menu lifecycle passed.`);
+            console.log(`${vue ? 'Nodes 2.0' : 'Classic'}: PNG/JPEG copy, empty-slot paste, Ctrl+V, Clipspace copy/paste interoperability and menu lifecycle passed.`);
         }
         assert.deepEqual(errors, [], 'No browser errors');
     } finally { await browser.close(); }

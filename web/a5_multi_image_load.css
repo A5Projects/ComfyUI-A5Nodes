@@ -34,6 +34,8 @@
 .a5-multi-tile.is-selected, .a5-multi-extras.is-selected { border-color: var(--a5-accent); }
 .a5-multi-tile.is-dragging, .a5-multi-extras.is-dragging { outline: 2px solid var(--a5-accent); outline-offset: -2px; }
 .a5-multi-tile.is-bypassed .a5-multi-preview img { opacity: .35; }
+.a5-multi-tile.is-overridden .a5-multi-preview img { opacity: .3; filter: grayscale(1); }
+.a5-multi-external { position: absolute; right: 3px; bottom: 3px; padding: 2px 4px; border-radius: 3px; background: var(--a5-bg); color: var(--a5-accent); font-size: 10px; pointer-events: none; }
 .a5-multi-preview { flex: 1; min-height: 18px; width: 100%; overflow: hidden; position: relative; padding: 0 !important; border: 0 !important; }
 .a5-multi-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .a5-multi-preview .a5-multi-placeholder { display: grid; place-items: center; width: 100%; height: 100%; opacity: .65; font-size: 11px; }
