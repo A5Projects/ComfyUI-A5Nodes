@@ -6,6 +6,7 @@ outpainting utilities.
 
 Existing A5 node IDs are preserved so workflows created with the standalone
 versions remain compatible.
+drop a star if you like. Or an issue if you find a ... issue. Thx.
 
 ## Changes in 0.1.6
 
