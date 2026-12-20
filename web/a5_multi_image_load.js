@@ -282,44 +282,62 @@ function createEditor(node, inputName, inputData) {
 
     async function chooseExisting(index) {
         selectTarget(index);
-        const body = openDialog(`Image ${index + 1} · input files`);
+        const body = openDialog(`Choose image for slot ${index + 1}`);
         const search = element("input");
         search.type = "search";
         search.placeholder = "Filter filenames";
         search.setAttribute("aria-label", "Filter image filenames");
-        const list = element("select");
-        list.size = 12;
-        list.setAttribute("aria-label", `Existing images for slot ${index + 1}`);
-        const note = element("div", "", "Loading files…");
+        const gallery = element("div", "a5-multi-gallery");
+        const footer = element("div", "a5-multi-picker-footer");
+        const note = element("span", "", "Loading files…");
+        note.setAttribute("role", "status");
+        // Bound both the DOM size and concurrent image loads for large input folders.
+        const pageSize = 24;
         let filenames = [];
-        function filter() {
-            const selected = list.value || state.slots[index].file;
-            list.replaceChildren();
-            const empty = element("option", "", "— Empty slot —");
-            empty.value = "";
-            list.append(empty);
-            for (const filename of filenames.filter(name => name.toLowerCase().includes(search.value.toLowerCase()))) {
-                const option = element("option", "", filename);
-                option.value = filename;
-                list.append(option);
-            }
-            list.value = selected;
-        }
-        function useSelection() {
-            if (list.selectedIndex < 0) return;
-            mutate(next => { next.slots[index].file = list.value; });
+        let matches = [];
+        let start = 0;
+        function choose(file) {
+            mutate(next => { next.slots[index].file = file; });
             closeDialog();
         }
-        search.addEventListener("input", filter);
-        list.addEventListener("dblclick", useSelection);
-        list.addEventListener("keydown", event => { if (event.key === "Enter") useSelection(); });
-        body.append(search, list, note, button("", "Use selected image", "Use selected image", useSelection));
+        const prev = button("", "◀", "Previous page", () => { start -= pageSize; renderPage(); });
+        const next = button("", "▶", "Next page", () => { start += pageSize; renderPage(); });
+        function renderPage() {
+            gallery.replaceChildren();
+            const end = Math.min(start + pageSize, matches.length);
+            for (const filename of matches.slice(start, end)) {
+                const card = button("a5-multi-choice", "", filename, () => choose(filename));
+                card.setAttribute("aria-pressed", String(filename === state.slots[index].file));
+                const image = element("img");
+                image.alt = "";
+                image.loading = "lazy";
+                image.decoding = "async";
+                image.src = viewURL(filename, revision);
+                card.append(image, element("span", "", filename));
+                gallery.append(card);
+            }
+            gallery.scrollTop = 0;
+            prev.hidden = next.hidden = matches.length <= pageSize;
+            prev.disabled = start === 0;
+            next.disabled = end === matches.length;
+            note.textContent = matches.length ? `${start + 1}–${end} of ${matches.length}` : "No matching images";
+        }
+        function filter(revealFile) {
+            const query = search.value.toLowerCase();
+            matches = filenames.filter(name => name.toLowerCase().includes(query));
+            const selected = revealFile ? matches.indexOf(revealFile) : -1;
+            start = selected < 0 ? 0 : Math.floor(selected / pageSize) * pageSize;
+            renderPage();
+        }
+        prev.hidden = next.hidden = true;
+        footer.append(button("", "Empty slot", "Empty slot", () => choose("")), note, prev, next);
+        search.addEventListener("input", () => filter());
+        body.append(search, gallery, footer);
         search.focus();
         try {
             filenames = await imageChoices();
             if (!body.isConnected) return;
-            note.textContent = `${filenames.length} files`;
-            filter();
+            filter(state.slots[index].file);
         } catch (error) { if (body.isConnected) note.textContent = `Could not load image choices: ${error.message}`; }
     }
 
@@ -556,6 +574,12 @@ function createEditor(node, inputName, inputData) {
         enable.addEventListener("change", () => mutate(next => { next.slots[index].enabled = enable.checked; }));
         enableLabel.append(enable, document.createTextNode(String(index + 1)));
         const preview = button("a5-multi-preview", "", `Preview image ${index + 1}`, () => showPreview(index));
+        preview.addEventListener("wheel", event => {
+            // Classic's DOM widget overlays the canvas. Nodes 2.0 routes the wheel itself.
+            if (app.ui.settings.getSettingValue("Comfy.VueNodes.Enabled")) return;
+            event.stopPropagation();
+            app.canvas.processMouseWheel(event);
+        }, { passive: false });
         const image = element("img");
         image.alt = `Reference ${index + 1}`;
         image.draggable = false;

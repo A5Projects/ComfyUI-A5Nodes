@@ -448,6 +448,15 @@ function ensureLatentOutput(node) {
     }
 }
 
+function ensureMaskSockets(node) {
+    if (!node.inputs?.some((input) => input.name === "mask")) {
+        node.addInput("mask", "MASK");
+    }
+    if (!node.outputs?.some((output) => output.name === "mask")) {
+        node.addOutput("mask", "MASK");
+    }
+}
+
 function initializeMegapixelsUi(node) {
     node.properties ??= {};
     node.properties.a5_size_unit = "megapixels";
@@ -479,7 +488,8 @@ function ensureLegacyPixelWidget(node, input) {
     let widget = findWidget(node, "target_total_pixels");
     if (!widget) {
         widget = node.addWidget("number", "target_total_pixels",
-            Math.round(findWidget(node, "megapixels").value * PIXELS_PER_MEGAPIXEL),
+            Math.round((node.__a5RestoringMegapixels ?? findWidget(node, "megapixels").value)
+                * PIXELS_PER_MEGAPIXEL),
             () => updatePaddingControlState(node), { min: 4096, max: 268435456, step: 10 });
         widget.type = "converted-widget";
         widget.hidden = true;
@@ -794,7 +804,8 @@ function updatePaddingControlState(node) {
         || bothOverridesActive
         || (manualOverrideActive && keepAspectCanBeOff);
     const paddingCanBeSelected = (
-        aspectHandling?.value === "padding" || hasLinkedInput(node, "aspect_handling")
+        ["padding", "transparent padding"].includes(aspectHandling?.value)
+        || hasLinkedInput(node, "aspect_handling")
     );
     const canvasActive = noImage && (presetActive || manualOverrideActive);
     const paddingControlsActive = !noImage && aspectControlsActive && paddingCanBeSelected;
@@ -831,7 +842,7 @@ function chainAspectRatioCallback(node) {
         const result = originalCallback?.apply(this, args);
         if (!node.__a5RestoringConfig && widget.value !== DISABLED_ASPECT_RATIO) {
             const aspectHandling = findWidget(node, "aspect_handling");
-            if (aspectHandling && aspectHandling.value !== "padding") {
+            if (aspectHandling && !["padding", "transparent padding"].includes(aspectHandling.value)) {
                 aspectHandling.value = "padding";
                 aspectHandling.callback?.("padding", node, aspectHandling);
             }
@@ -976,6 +987,7 @@ app.registerExtension({
             originalOnNodeCreated?.apply(this, args);
             initializeMegapixelsUi(this);
             ensureLatentOutput(this);
+            ensureMaskSockets(this);
             enforceMul16Default(this);
             addSectionDivider(this, {
                 name: "a5_manual_override_divider",
@@ -989,6 +1001,10 @@ app.registerExtension({
         const originalConfigure = nodeType.prototype.configure;
         nodeType.prototype.configure = function (config, ...args) {
             const migratedConfig = migrateMegapixelsConfig(migrateBasicWidgetLayout(config));
+            // Some frontends restore links before applying the saved widget values.
+            // Seed the linked Primitive from the workflow instead of the 1 MP default.
+            this.__a5RestoringMegapixels = migratedConfig.widgets_values_named?.megapixels
+                ?? migratedConfig.widgets_values?.[0];
             restoreInputOrder(this, migratedConfig, nodeData);
             this.__a5RestoringConfig = true;
             let result;
@@ -996,9 +1012,11 @@ app.registerExtension({
                 result = originalConfigure?.apply(this, [migratedConfig, ...args]);
             } finally {
                 this.__a5RestoringConfig = false;
+                delete this.__a5RestoringMegapixels;
             }
             initializeMegapixelsUi(this);
             ensureLatentOutput(this);
+            ensureMaskSockets(this);
             this.__a5ReadoutStateKey = undefined;
             enforceMul16Default(this);
             initializePaddingUi(this);

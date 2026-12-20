@@ -8,6 +8,19 @@ Existing A5 node IDs are preserved so workflows created with the standalone
 versions remain compatible.
 drop a star if you like. Or an issue if you find a ... issue. Thx.
 
+## Changes in 0.1.7
+
+- **Multi Image Load** now opens a searchable thumbnail grid when you click
+  a filename. The picker shows 24 images per page. Scrolling over a slot's
+  preview follows your canvas wheel settings in Classic and Nodes 2.0.
+- **Scale and padding** now accepts an optional mask and adds a mask output
+  after **Empty Latent**. Choose **transparent padding** to extend transparent
+  images while keeping their alpha. Opaque images use the selected padding color.
+- Fixed a case where reopening a scale workflow with a connected legacy pixel
+  input could reset its value to 1 MP.
+
+Restart ComfyUI and refresh the browser after updating.
+
 ## Changes in 0.1.6
 
 - Universal Latent Presets now uses a megapixel field and a short aspect-ratio
@@ -103,13 +116,14 @@ combined batch are produced.
   to external images. Disconnecting restores the stored image. External inputs
   never enter `image_list`; that output keeps the enabled stored originals and extras.
 - Use each slot's previous/next arrows to browse the available image filenames.
-- Load each reference using its upload button, filename list, drag-and-drop,
+- Load each reference using its upload button, filename picker, drag-and-drop,
   or clipboard paste. Right-click any slot, including an empty one, for
   **Paste image**, **Copy image**, **Copy (Clipspace)**, and **Paste (Clipspace)**
   when supported. Clipspace paste replaces only the clicked slot with its selected
   image, keeping bypass and wiring intact. Copy uses the original image.
   Right-click then Escape also selects a slot
   for Ctrl+V without opening a dialog. Click a loaded thumbnail for a larger preview.
+  Scrolling over a thumbnail uses the canvas wheel settings.
 - Uncheck a tile to bypass its reference and exclude it from the list. The file
   and cable remain in place; the other output numbers never move. Empty and
   bypassed references return `None`, for receivers that accept absent images
@@ -137,7 +151,8 @@ the workflow. Uploaded files use ComfyUI's normal input storage and must still
 be available when reopening the workflow on another machine. Decoding uses
 the installed core Load Image implementation; animated files contribute their
 first frame. The custom DOM controls support Classic and Nodes 2.0, using the
-normal Load Image file choices in a searchable text list.
+normal Load Image file choices in a searchable thumbnail grid. Click a filename
+to open the grid, or use the arrows beside it to step through files directly.
 
 Backend/API input: `state` is a JSON string with `version: 1`, six
 `slots: [{file, enabled}, ...]`, `extras: [filename, ...]`, `resize`,
@@ -269,7 +284,12 @@ Image padding:
 Padding mode enabled 
 - IF manually width and height are entered as override and "Keep Aspect" is OFF
 - OR you select a aspect ratio from the dropdown
-- you can select the options: stretch (image). Or Padding.
+- Choose **stretch img**, **padding** or **transparent padding**.
+
+For PNG transparency, connect both **IMAGE** and **MASK** from Load Image.
+Embedded alpha also works. The **mask** output matches the resized image.
+White marks transparent or masked regions and all added padding, including
+colored padding. A blank canvas produces a black mask.
   
 Padding opens up the padding section. Fill the resized part of the image that is NOT the image (Letterbox) with a selectable and pickable color. Padding left/top or right/bottom of the image. select color from elsewhere on the comfy canvas, example from the background color of your input image edge to match it for the padding.
 This was a mess because of browsers and ndoes2.0. The dedicated "Pick color" button works in every combiantion (click the cursor on the needed color. 

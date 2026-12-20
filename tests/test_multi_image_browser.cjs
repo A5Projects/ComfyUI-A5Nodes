@@ -2,6 +2,59 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 
+async function checkThumbnailControls(page) {
+    const scale = () => page.evaluate(() => testApp.canvas.ds.scale);
+    const initialPose = await page.evaluate(() => ({
+        scale: testApp.canvas.ds.scale, offset: Array.from(testApp.canvas.ds.offset),
+    }));
+    const resetPose = () => page.evaluate(pose => {
+        testApp.canvas.ds.scale = pose.scale;
+        testApp.canvas.ds.offset = pose.offset.slice();
+        testApp.graph.setDirtyCanvas(true, true);
+    }, initialPose);
+    const wheel = async delta => {
+        const before = await scale();
+        await page.mouse.wheel(0, delta);
+        await page.waitForFunction(before => testApp.canvas.ds.scale !== before, before, { timeout: 5000 });
+        return scale();
+    };
+    // Compare with a real wheel event on the exposed canvas to catch double zoom.
+    await page.mouse.move(1100, 750);
+    const canvasZoom = await wheel(-120);
+    await resetPose();
+    for (const index of [0, 1]) {
+        const preview = page.locator(`.a5-multi-tile[data-slot="${index}"]:visible .a5-multi-preview`);
+        await preview.hover();
+        assert.equal(await wheel(-120), canvasZoom, 'Filled and empty previews follow native canvas zoom');
+        await preview.hover();
+        assert.ok(await wheel(120) < canvasZoom, 'Zoom out works over a preview');
+        await resetPose();
+    }
+
+    const filenames = await page.evaluate(() => multiFixtures);
+    const saved = await page.evaluate(() => JSON.parse(testWidget.value));
+    const selector = page.getByRole('button', { name: 'Choose existing image 2', exact: true });
+    await selector.click();
+    const dialog = page.locator('dialog:visible');
+    const search = dialog.getByRole('searchbox');
+    await search.fill(filenames[1].toUpperCase());
+    const result = dialog.getByRole('button', { name: filenames[1], exact: true });
+    await result.waitFor();
+    await result.locator('img').evaluate(image => image.decode());
+    assert.equal(await dialog.locator('.a5-multi-choice').count(), 1);
+    const before = await scale();
+    await search.hover();
+    await page.mouse.wheel(0, -120);
+    await result.click();
+    assert.equal(await scale(), before, 'Wheel over the picker leaves the canvas in place');
+    const expected = structuredClone(saved);
+    expected.slots[1].file = filenames[1];
+    assert.deepEqual(await page.evaluate(() => JSON.parse(testWidget.value)), expected);
+    await selector.click();
+    await dialog.getByRole('button', { name: 'Empty slot', exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(testWidget.value)), saved);
+}
+
 async function checkExternalInputs(page, vue) {
     const setup = await page.evaluate(() => {
         const node = testNode;
@@ -149,6 +202,7 @@ async function checkExternalInputs(page, vue) {
             const slot = index => page.locator(`.a5-multi-tile[data-slot="${index}"]:visible`);
             await slot(0).waitFor();
             await page.waitForFunction(() => document.querySelector('.a5-multi-tile img')?.naturalWidth === 71);
+            await checkThumbnailControls(page);
             await slot(0).click({ button: 'right' });
             const menu = page.getByRole('menu', { name: 'Image 1 actions', exact: true });
             await menu.waitFor();

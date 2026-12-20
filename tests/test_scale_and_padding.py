@@ -200,36 +200,45 @@ class PaddingTests(unittest.TestCase):
         return self.node.execute(**values)["result"]
 
     def test_both_overrides_activate_padding_and_preserve_batch(self):
-        output, width, height, size_text, latent = self.execute()
+        output, width, height, size_text, latent, mask = self.execute()
         self.assertEqual(tuple(output.shape), (2, 4, 8, 3))
         self.assertEqual((width, height, size_text), (8, 4, "8x4"))
         self.assertEqual(tuple(latent["samples"].shape), (2, 4, 1, 1))
         self.assertEqual(torch.count_nonzero(latent["samples"]).item(), 0)
         self.assertTrue(torch.allclose(output[:, :, :4, 0], torch.ones((2, 4, 4))))
         self.assertTrue(torch.allclose(output[:, :, 4:, :], torch.zeros((2, 4, 4, 3))))
+        self.assertEqual(tuple(mask.shape), (2, 4, 8))
+        self.assertTrue(torch.all(mask[:, :, :4] == 0))
+        self.assertTrue(torch.all(mask[:, :, 4:] == 1))
 
     def test_padding_placement_and_color(self):
-        left, _, _, _, _ = self.execute(
+        left, _, _, _, _, mask = self.execute(
             padding_side="left / top",
             padding_color="#00ff00",
         )
         self.assertTrue(torch.allclose(left[:, :, :4, 1], torch.ones((2, 4, 4))))
         self.assertTrue(torch.allclose(left[:, :, 4:, 0], torch.ones((2, 4, 4))))
+        self.assertTrue(torch.all(mask[:, :, :4] == 1))
+        self.assertTrue(torch.all(mask[:, :, 4:] == 0))
 
-        center, _, _, _, _ = self.execute(padding_side="center")
+        center, _, _, _, _, mask = self.execute(padding_side="center")
         self.assertTrue(torch.allclose(center[:, :, :2, :], torch.zeros((2, 4, 2, 3))))
         self.assertTrue(torch.allclose(center[:, :, 2:6, 0], torch.ones((2, 4, 4))))
         self.assertTrue(torch.allclose(center[:, :, 6:, :], torch.zeros((2, 4, 2, 3))))
+        self.assertTrue(torch.all(mask[:, :, :2] == 1))
+        self.assertTrue(torch.all(mask[:, :, 2:6] == 0))
+        self.assertTrue(torch.all(mask[:, :, 6:] == 1))
 
     def test_stretch_img_and_legacy_stretch_resize_directly(self):
         for handling in ("stretch img", "stretch"):
             with self.subTest(handling=handling):
-                output, width, height, _, _ = self.execute(aspect_handling=handling)
+                output, width, height, _, _, mask = self.execute(aspect_handling=handling)
                 self.assertEqual((width, height), (8, 4))
                 self.assertTrue(torch.allclose(output[..., 0], torch.ones((2, 4, 8))))
+                self.assertEqual(torch.count_nonzero(mask).item(), 0)
 
     def test_selected_ratio_activates_padding_without_override(self):
-        output, width, height, _, _ = self.execute(
+        output, width, height, _, _, _ = self.execute(
             target_total_pixels=4096,
             dimension_rule="mul16",
             aspect_ratio="16:9 (Widescreen)",
@@ -241,6 +250,65 @@ class PaddingTests(unittest.TestCase):
         self.assertEqual(height % 16, 0)
         self.assertEqual(tuple(output.shape), (2, height, width, 3))
         self.assertGreater(output[..., 2].sum().item(), 0)
+
+    def test_transparent_padding_from_rgba_or_load_image_mask(self):
+        source_mask = torch.tensor([[[1., 0.], [0.5, 0.]]])
+        image = self.image[:1]
+        rgba = torch.cat((image, (1 - source_mask).unsqueeze(-1)), dim=-1)
+        for method in ("lanczos", "bilinear", "nearest-exact"):
+            for settings in (dict(image=rgba), dict(image=image, mask=source_mask)):
+                for side in ("left / top", "center", "right / bottom"):
+                    for width, height in ((8, 4), (4, 8), (4, 4)):
+                        with self.subTest(method=method, side=side, size=(width, height)):
+                            result = self.execute(**settings, width_override=width,
+                                                  height_override=height, padding_side=side,
+                                                  upscale_method=method,
+                                                  aspect_handling="transparent padding")
+                            output, _, _, _, _, mask = result
+                            self.assertEqual(tuple(output.shape), (1, height, width, 4))
+                            self.assertTrue(torch.equal(mask, 1 - output[..., 3]))
+                            x = {"left / top": width - 4, "center": (width - 4) // 2,
+                                 "right / bottom": 0}[side]
+                            y = {"left / top": height - 4, "center": (height - 4) // 2,
+                                 "right / bottom": 0}[side]
+                            self.assertLess(mask[:, y:y+4, x:x+4].min().item(), 1)
+                            outside = mask.clone()
+                            outside[:, y:y+4, x:x+4] = 1
+                            self.assertTrue(torch.all(outside == 1))
+
+    def test_transparent_padding_falls_back_to_color_without_transparency(self):
+        for mask in (None, torch.zeros((1, 64, 64))):
+            output, *_, result_mask = self.execute(mask=mask, padding_color="#00ff00",
+                                                   aspect_handling="transparent padding")
+            self.assertEqual(tuple(output.shape), (2, 4, 8, 3))
+            self.assertTrue(torch.all(output[:, :, 4:, 1] == 1))
+            self.assertTrue(torch.all(result_mask[:, :, 4:] == 1))
+        rgba = torch.cat((self.image, torch.ones_like(self.image[..., :1])), dim=-1)
+        output = self.execute(image=rgba, aspect_handling="transparent padding")[0]
+        self.assertTrue(torch.all(output[..., 3] == 1))
+
+    def test_mixed_batch_transparency_uses_per_image_fallback(self):
+        mask = torch.zeros((2, 2, 2))
+        mask[0, 0, 0] = 1
+        output, *_, result_mask = self.execute(mask=mask, padding_color="#00ff00",
+                                               aspect_handling="transparent padding")
+        self.assertEqual(tuple(output.shape), (2, 4, 8, 4))
+        self.assertTrue(torch.all(output[0, :, 4:, 3] == 0))
+        self.assertTrue(torch.all(output[1, :, 4:, 3] == 1))
+        self.assertTrue(torch.all(output[1, :, 4:, 1] == 1))
+        self.assertTrue(torch.all(result_mask[:, :, 4:] == 1))
+
+    def test_mask_is_resized_for_stretch_and_ordinary_scaling(self):
+        mask = torch.tensor([[1., 0.], [1., 0.]])
+        for settings in (dict(aspect_handling="stretch img"),
+                         dict(width_override=0, height_override=0,
+                              target_total_pixels=4096, dimension_rule="Multi16")):
+            output, width, height, _, _, result_mask = self.execute(mask=mask, **settings)
+            self.assertEqual(tuple(result_mask.shape), (2, height, width))
+            self.assertTrue(torch.all(result_mask[:, :, 0] == 1))
+            self.assertTrue(torch.all(result_mask[:, :, -1] == 0))
+            self.assertTrue(torch.equal(result_mask[0], result_mask[1]))
+            self.assertEqual(output.shape[-1], 3)
 
 
 class BlankCanvasTests(unittest.TestCase):
@@ -269,12 +337,14 @@ class BlankCanvasTests(unittest.TestCase):
                     with self.subTest(preset=preset, rule=rule, policy=policy):
                         response = self.execute(aspect_ratio=preset,
                                                 dimension_rule=rule, scale_policy=policy)
-                        image, width, height, text, latent = response["result"]
+                        image, width, height, text, latent, mask = response["result"]
                         self.assertEqual((width, height),
                                          preset_dimensions_for_total(rw / rh, 4096, rule))
                         self.assertEqual(width % multiple, 0)
                         self.assertEqual(height % multiple, 0)
                         self.assertEqual(tuple(image.shape), (1, height, width, 3))
+                        self.assertEqual(tuple(mask.shape), (1, height, width))
+                        self.assertEqual(torch.count_nonzero(mask).item(), 0)
                         self.assertEqual(text, f"{width}x{height}")
                         self.assertEqual(response["ui"]["blank_image"], [True])
                         self.assertEqual(latent["downscale_ratio_spacial"], 8)
@@ -307,7 +377,7 @@ class BlankCanvasTests(unittest.TestCase):
         for color, rgb in (("#808080", (128, 128, 128)), ("#00ff00", (0, 255, 0)),
                            ("#0000ffff", (0, 0, 255)), ("#ffffff", (255, 255, 255)),
                            ("#000000", (0, 0, 0))):
-            for handling in ("padding", "stretch img"):
+            for handling in ("padding", "stretch img", "transparent padding"):
                 for side in ("right / bottom", "left / top", "center"):
                     image = self.execute(width_override=7, height_override=3,
                                          padding_color=color, aspect_handling=handling,
@@ -332,9 +402,10 @@ class BlankCanvasTests(unittest.TestCase):
         with patch("comfy.model_management.intermediate_device", return_value=torch.device("cpu")), \
              patch("comfy.model_management.intermediate_dtype", return_value=torch.float16):
             response = self.execute(width_override=1025, height_override=577)
-        image, width, height, text, latent = response["result"]
+        image, width, height, text, latent, mask = response["result"]
         self.assertEqual((width, height, text), (1026, 578, "1026x578"))
         self.assertEqual(tuple(image.shape), (1, 578, 1026, 3))
+        self.assertEqual(tuple(mask.shape), (1, 578, 1026))
         self.assertEqual(tuple(latent["samples"].shape), (1, 4, 73, 129))
         self.assertEqual(latent["samples"].dtype, torch.float16)
         self.assertEqual(latent["samples"].device.type, "cpu")
@@ -359,8 +430,9 @@ class BlankCanvasTests(unittest.TestCase):
         schema = node_class.INPUT_TYPES()
         self.assertNotIn("image", schema["required"])
         self.assertEqual(schema["optional"]["image"][0], "IMAGE")
-        self.assertEqual(node_class.RETURN_TYPES, ("IMAGE", "INT", "INT", "STRING", "LATENT"))
-        self.assertEqual(node_class.RETURN_NAMES, ("image", "width", "height", "size_text", "Empty Latent"))
+        self.assertEqual(schema["optional"]["mask"][0], "MASK")
+        self.assertEqual(node_class.RETURN_TYPES, ("IMAGE", "INT", "INT", "STRING", "LATENT", "MASK"))
+        self.assertEqual(node_class.RETURN_NAMES, ("image", "width", "height", "size_text", "Empty Latent", "mask"))
         self.assertEqual(list(schema["required"]), [
             "dimension_rule", "aspect_ratio", "scale_policy",
             "upscale_method", "width_override", "height_override", "keep_aspect",

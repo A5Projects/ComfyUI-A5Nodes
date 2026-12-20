@@ -1,6 +1,7 @@
 import re
 
 import torch
+import torch.nn.functional as F
 import comfy.model_management
 
 from .scale_core import (
@@ -62,6 +63,34 @@ def padding_fill_values(color, channels: int, device, dtype):
     return values
 
 
+def resize_mask(mask: torch.Tensor, width: int, height: int):
+    if mask.shape[-2:] == (height, width):
+        return mask
+    return F.interpolate(
+        mask.unsqueeze(1), size=(height, width), mode="bilinear",
+        align_corners=False,
+    ).squeeze(1).clamp(0.0, 1.0)
+
+
+def source_mask_for_image(image: torch.Tensor, mask):
+    batch, height, width, channels = image.shape
+    # ComfyUI MASK values are inverted alpha: 1 is transparent/masked.
+    source_mask = (
+        1.0 - image[..., -1] if channels in (2, 4)
+        else image.new_zeros((batch, height, width))
+    )
+    if mask is None:
+        return source_mask
+
+    mask = mask.to(device=image.device, dtype=image.dtype)
+    if mask.ndim == 2:
+        mask = mask.unsqueeze(0)
+    if mask.ndim != 3 or mask.shape[0] not in (1, batch):
+        raise ValueError("Mask must be HW or BHW, with one mask or one per input image.")
+    mask = resize_mask(mask.clamp(0.0, 1.0), width, height)
+    return torch.maximum(source_mask, mask)
+
+
 def resize_with_one_sided_padding(
     image: torch.Tensor,
     canvas_width: int,
@@ -69,6 +98,8 @@ def resize_with_one_sided_padding(
     upscale_method: str,
     padding_side: str,
     padding_color: str,
+    source_mask: torch.Tensor,
+    transparent_padding: bool,
 ):
     batch, source_height, source_width, channels = image.shape
     fitted_width, fitted_height = contain_dimensions(
@@ -77,7 +108,21 @@ def resize_with_one_sided_padding(
         canvas_width,
         canvas_height,
     )
+    transparent_frames = None
+    if transparent_padding:
+        has_transparency = source_mask.amax(dim=(1, 2)) > 0
+        if has_transparency.any().item():
+            # Standard Load Image splits RGB and transparency into two sockets.
+            rgb = image[..., :1].expand(-1, -1, -1, 3) if channels < 3 else image[..., :3]
+            image = torch.cat((rgb, (1.0 - source_mask).unsqueeze(-1)), dim=-1)
+            channels = 4
+            transparent_frames = has_transparency
+
     fitted = resize_bhwc(image, fitted_width, fitted_height, upscale_method)
+    fitted_mask = (
+        1.0 - fitted[..., -1] if transparent_frames is not None
+        else resize_mask(source_mask, fitted_width, fitted_height)
+    )
 
     fill_values = padding_fill_values(
         parse_hex_color(padding_color),
@@ -91,6 +136,10 @@ def resize_with_one_sided_padding(
         canvas_width,
         channels,
     ).clone()
+    if transparent_frames is not None:
+        # A mixed batch uses RGBA throughout; opaque frames keep colored padding.
+        canvas[..., -1] = (~transparent_frames).to(image.dtype).view(batch, 1, 1)
+    canvas_mask = image.new_ones((batch, canvas_height, canvas_width))
 
     spare_width = canvas_width - fitted_width
     spare_height = canvas_height - fitted_height
@@ -104,13 +153,14 @@ def resize_with_one_sided_padding(
         offset_x = spare_width
         offset_y = spare_height
 
-    canvas[
-        :,
-        offset_y : offset_y + fitted_height,
-        offset_x : offset_x + fitted_width,
-        :,
-    ] = fitted
-    return canvas.clamp(0.0, 1.0)
+    region = (
+        slice(None),
+        slice(offset_y, offset_y + fitted_height),
+        slice(offset_x, offset_x + fitted_width),
+    )
+    canvas[region] = fitted
+    canvas_mask[region] = fitted_mask
+    return canvas.clamp(0.0, 1.0), canvas_mask
 
 
 class A5PadScaleToTotalPixels:
@@ -122,7 +172,9 @@ class A5PadScaleToTotalPixels:
 
     DESCRIPTION = (
         "Resize or pad an image, or generate a solid-color canvas without an "
-        "image using an aspect preset or manual dimensions. Always outputs an "
+        "image using an aspect preset or manual dimensions. Accepts a mask or "
+        "embedded alpha and can extend transparent images with transparent padding. "
+        "Always outputs a matching mask and an "
         "empty latent; its dimensions round up independently to multiples of 8."
     )
 
@@ -134,8 +186,10 @@ class A5PadScaleToTotalPixels:
         required.update(
             {
                 "aspect_handling": (
-                    ["padding", "stretch img"],
-                    {"default": "padding"},
+                    ["padding", "stretch img", "transparent padding"],
+                    {"default": "padding", "tooltip": "Transparent padding preserves "
+                     "alpha from an RGBA image or connected mask. Opaque images "
+                     "fall back to padding_color."},
                 ),
                 "padding_side": (
                     ["right / bottom", "center", "left / top"],
@@ -177,11 +231,16 @@ class A5PadScaleToTotalPixels:
                      "tooltip": "Legacy total-pixel input for existing workflows. "
                      "When connected, it overrides megapixels."},
                 ),
+                "mask": (
+                    "MASK",
+                    {"tooltip": "Optional. Connect Load Image's MASK output for PNG "
+                     "transparency, or supply another mask. White is masked/transparent."},
+                ),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "INT", "INT", "STRING", "LATENT")
-    RETURN_NAMES = ("image", "width", "height", "size_text", "Empty Latent")
+    RETURN_TYPES = ("IMAGE", "INT", "INT", "STRING", "LATENT", "MASK")
+    RETURN_NAMES = ("image", "width", "height", "size_text", "Empty Latent", "mask")
     OUTPUT_TOOLTIPS = (
         "Resized/padded image, or a solid-color canvas when no image is supplied.",
         "Actual output image width in pixels.",
@@ -190,6 +249,9 @@ class A5PadScaleToTotalPixels:
         "Empty latent, never an image encoding. Each dimension rounds up to a "
         "multiple of 8 independently of the image. The sampler may adapt it "
         "further for the model.",
+        "Image-sized mask. White marks input transparency, supplied mask regions "
+        "and newly padded areas. Blank color canvases and unmasked opaque images "
+        "without padding have a black mask.",
     )
     FUNCTION = "execute"
     CATEGORY = "A5/image/transform"
@@ -209,6 +271,7 @@ class A5PadScaleToTotalPixels:
         image=None,
         megapixels=DEFAULT_MEGAPIXELS,
         target_total_pixels=None,
+        mask=None,
     ):
         if target_total_pixels is None:
             target_total_pixels = megapixels_to_total_pixels(megapixels)
@@ -219,9 +282,11 @@ class A5PadScaleToTotalPixels:
             )
             color = torch.tensor(parse_hex_color(padding_color), dtype=torch.float32)
             output = color.view(1, 1, 1, 3).expand(1, height, width, 3).clone()
-            return self.result_with_latent(output, width, height, blank=True)
+            output_mask = output.new_zeros((1, height, width))
+            return self.result_with_latent(output, width, height, blank=True, mask=output_mask)
 
         image = ensure_bhwc(image)
+        source_mask = source_mask_for_image(image, mask)
         _, source_height, source_width, _ = image.shape
         width, height, has_manual_override = resolve_dimensions(
             source_width,
@@ -244,23 +309,28 @@ class A5PadScaleToTotalPixels:
             or both_overrides
             or (has_manual_override and keep_aspect == "off")
         )
-        use_padding = aspect_mismatch_active and aspect_handling == "padding"
+        use_padding = aspect_mismatch_active and aspect_handling in (
+            "padding", "transparent padding",
+        )
         if use_padding:
-            output = resize_with_one_sided_padding(
+            output, output_mask = resize_with_one_sided_padding(
                 image,
                 width,
                 height,
                 upscale_method,
                 padding_side,
                 padding_color,
+                source_mask,
+                transparent_padding=aspect_handling == "transparent padding",
             )
         else:
             output = resize_bhwc(image, width, height, upscale_method)
+            output_mask = resize_mask(source_mask, width, height)
 
-        return self.result_with_latent(output, width, height, blank=False)
+        return self.result_with_latent(output, width, height, blank=False, mask=output_mask)
 
     @staticmethod
-    def result_with_latent(output, width, height, blank):
+    def result_with_latent(output, width, height, blank, mask):
         latent_width = ((width + 7) // 8) * 8
         latent_height = ((height + 7) // 8) * 8
         latent = {
@@ -272,7 +342,7 @@ class A5PadScaleToTotalPixels:
             "downscale_ratio_spacial": 8,
         }
         result = result_with_size(output, width, height)
-        result["result"] += (latent,)
+        result["result"] += (latent, mask)
         result["ui"].update({
             "blank_image": [blank],
             "latent_width": [latent_width],

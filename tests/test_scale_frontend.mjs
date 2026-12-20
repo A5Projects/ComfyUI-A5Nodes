@@ -68,6 +68,7 @@ async function harness({ modern = true, legacy = "available" } = {}) {
             config.inputs?.forEach((input, index) => {
                 if (this.inputs[index]) this.inputs[index].link = input.link;
             });
+            if (config.inputs?.some(input => input.link != null)) this.onConnectionsChange();
             Object.assign(this.properties, config.properties);
             config.widgets_values?.forEach((value, index) => {
                 if (this.widgets[index]) this.widgets[index].value = value;
@@ -79,7 +80,7 @@ async function harness({ modern = true, legacy = "available" } = {}) {
         }
     }
     await extension.beforeRegisterNodeDef(Node, { name: "A5scale_to_total_pixels_safe",
-        input: { required: {}, optional: { image: ["IMAGE"], target_total_pixels: ["INT"] } } });
+        input: { required: {}, optional: { image: ["IMAGE"], target_total_pixels: ["INT"], mask: ["MASK"] } } });
     extension.setup();
     const node = new Node();
     const widget = (name) => node.widgets.find((item) => item.name === name);
@@ -192,7 +193,7 @@ test("upstream changes clear stale labels but unrelated changes retain them", as
     assert.equal(node.outputs[1].label, "width");
 });
 
-test("old workflows append latent without moving existing output links", async () => {
+test("old workflows append latent and mask without moving existing output links", async () => {
     const { node, widget } = await harness();
     const originalOutputs = node.outputs.slice(0, 4).map((output, index) => ({ ...output, links: [50 + index] }));
     const config = {
@@ -203,7 +204,7 @@ test("old workflows append latent without moving existing output links", async (
             "stretch", "center", "#010203"],
     };
     node.configure(config);
-    assert.equal(node.outputs.length, 5);
+    assert.equal(node.outputs.length, 6);
     originalOutputs.forEach((output, index) => assert.deepEqual(node.outputs[index].links, output.links));
     assert.equal(node.inputs[0].link, 99);
     assert.equal(widget("aspect_handling").value, "stretch img");
@@ -214,7 +215,7 @@ test("old workflows append latent without moving existing output links", async (
         properties: structuredClone(node.properties),
         widgets_values: node.widgets.filter((item) => item.serialize !== false).map((item) => item.value) };
     node.configure(saved);
-    assert.equal(node.outputs.length, 5);
+    assert.equal(node.outputs.length, 6);
     assert.equal(widget("padding_color").value, "#010203");
     assert.equal(widget("aspect_handling").value, "stretch img");
     assert.equal(widget("megapixels").value, 0.75);
@@ -234,7 +235,7 @@ test("legacy 7, 8 and 12 widget layouts still migrate", async () => {
         assert.equal(widget("dimension_rule").value, "Multi16");
         assert.equal(widget("width_override").value, 1024);
         assert.equal(widget("height_override").value, 768);
-        assert.equal(node.outputs.length, 5);
+        assert.equal(node.outputs.length, 6);
         assert.equal(widget("megapixels").value, 0.75);
     }
 });
@@ -246,7 +247,7 @@ test("megapixels is the first widget and new nodes have no legacy socket", async
     assert.equal(node.widgets[0].options.precision, 3);
     assert.equal(node.widgets[0].options.round, false);
     assert.equal(node.properties.a5_size_unit, "megapixels");
-    assert.deepEqual(node.inputs.map((input) => input.name), ["image"]);
+    assert.deepEqual(node.inputs.map((input) => input.name), ["image", "mask"]);
 });
 
 test("old latent name migrates in place with all output links preserved", async () => {
@@ -255,10 +256,48 @@ test("old latent name migrates in place with all output links preserved", async 
     outputs[4].name = "latent";
     outputs[4].label = "1032x584 latent";
     node.configure({ outputs });
-    assert.equal(node.outputs.length, 5);
+    assert.equal(node.outputs.length, 6);
     assert.equal(node.outputs[4].name, "Empty Latent");
     assert.equal(node.outputs[4].label, "Empty Latent");
     outputs.forEach((output, index) => assert.deepEqual(node.outputs[index].links, output.links));
+});
+
+test("pre-mask workflows append a mask output without moving the latent link", async () => {
+    const { node } = await harness();
+    const outputs = node.outputs.slice(0, 5).map((output, index) => ({
+        ...output, links: [index + 10],
+    }));
+    node.configure({ outputs, inputs: [{ name: "image", type: "IMAGE", link: 7 }] });
+    assert.equal(node.outputs.length, 6);
+    outputs.forEach((output, index) => assert.deepEqual(node.outputs[index].links, output.links));
+    assert.equal(node.outputs[5].name, "mask");
+    assert.equal(node.outputs[5].type, "MASK");
+    assert.equal(node.inputs[0].link, 7);
+    assert.equal(node.inputs[1].name, "mask");
+    assert.equal(node.inputs[1].link, null);
+});
+
+test("transparent padding keeps placement and fallback color available and survives preset changes", async () => {
+    const { node, connect, set, widget } = await harness();
+    connect({ id: 2, mode: 0, inputs: [] });
+    set("aspect_ratio", "1:1 (Square)");
+    set("aspect_handling", "transparent padding");
+    assert.equal(widget("padding_side").disabled, false);
+    assert.equal(widget("padding_color").disabled, false);
+    set("aspect_ratio", "16:9 (Widescreen)");
+    assert.equal(widget("aspect_handling").value, "transparent padding");
+    node.inputs.find((input) => input.name === "mask").link = 55;
+    node.outputs[5].links = [66];
+    const saved = {
+        properties: structuredClone(node.properties),
+        inputs: structuredClone(node.inputs),
+        outputs: structuredClone(node.outputs),
+        widgets_values: node.widgets.filter((item) => item.serialize !== false).map((item) => item.value),
+    };
+    node.configure(saved);
+    assert.equal(widget("aspect_handling").value, "transparent padding");
+    assert.equal(node.inputs.find((input) => input.name === "mask").link, 55);
+    assert.deepEqual(node.outputs[5].links, [66]);
 });
 
 test("pixel targets migrate exactly and save/reload never converts them twice", async () => {
@@ -327,13 +366,13 @@ test("core slot-index restoration preserves pixel and image cables across reload
     ];
     node.configure({ inputs, widgets_values: [2000001, "Multi16", "both", "lanczos", 0, 0, "on"] });
     assert.deepEqual(Array.from(node.inputs, input => [input.name, input.link]),
-        [["target_total_pixels", 42], ["image", 99]]);
+        [["target_total_pixels", 42], ["image", 99], ["mask", null]]);
     assert.equal(widget("target_total_pixels").serializeValue(), 2000001);
     const saved = { inputs: structuredClone(node.inputs), properties: structuredClone(node.properties),
         widgets_values: node.widgets.filter(item => item.serialize !== false).map(item => item.value) };
     node.configure(saved);
     assert.deepEqual(Array.from(node.inputs, input => [input.name, input.link]),
-        [["target_total_pixels", 42], ["image", 99]]);
+        [["target_total_pixels", 42], ["image", 99], ["mask", null]]);
     assert.equal(widget("target_total_pixels").serializeValue(), 2000001);
 });
 

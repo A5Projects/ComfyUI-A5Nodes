@@ -220,6 +220,31 @@ emptyNavigation.root.querySelectorAll(".a5-multi-step")[1].click();
 await new Promise(setImmediate);
 assert.deepEqual(read(emptyNavigation), defaultState(), "an empty server list is a safe no-op");
 
+// Large folders open on the saved selection and search across every page.
+choices = Array.from({ length: 61 }, (_, i) => `photo-${i}.png`);
+const galleryState = defaultState();
+galleryState.slots[2] = { file: "photo-60.png", enabled: false };
+const galleryNode = makeNode(galleryState);
+tiles(galleryNode)[2].querySelectorAll(".a5-multi-filename")[0].click();
+await new Promise(setImmediate);
+const picker = document.body.querySelectorAll("dialog")[0];
+const cards = () => picker.querySelectorAll(".a5-multi-choice");
+const pageButton = label => picker.querySelectorAll("button").find(b => b.attributes["aria-label"] === label);
+assert.ok(cards().length < choices.length);
+assert.equal(pageButton("photo-60.png").attributes["aria-pressed"], "true");
+assert.ok(pageButton("Next page").disabled);
+pageButton("Previous page").click();
+assert.ok(!pageButton("Next page").disabled);
+pageButton("Next page").click();
+assert.ok(pageButton("photo-60.png"));
+const filter = picker.querySelectorAll("input")[0];
+filter.value = "PHOTO-1.PNG";
+filter.dispatch("input");
+assert.equal(cards().length, 1);
+cards()[0].click();
+assert.deepEqual(read(galleryNode).slots[2], { file: "photo-1.png", enabled: false });
+choices = [];
+
 // Empty and populated slots have their own menu, with no native menu/dialog.
 const contextNode = makeNode();
 const menu = () => document.body.querySelectorAll(".a5-multi-image-menu")[0];
